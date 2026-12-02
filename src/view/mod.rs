@@ -20,6 +20,7 @@ pub struct Pane {
     preedit: String,
     composing: bool,
     scroll_fraction: f32,
+    scrollbar_grab: f32,
     last_mouse: Option<(u16, u16)>,
     graphic: Option<(u64, egui::TextureHandle)>,
     /// Consecutive clicks on one cell, and when the last landed. egui's own count
@@ -33,6 +34,7 @@ pub struct Pane {
 }
 
 mod gesture;
+mod scrollbar;
 mod selection;
 #[cfg(test)]
 mod tests;
@@ -61,6 +63,7 @@ impl Pane {
             preedit: String::new(),
             composing: false,
             scroll_fraction: 0.0,
+            scrollbar_grab: 0.0,
             last_mouse: None,
             graphic: None,
             clicks: 0,
@@ -86,10 +89,11 @@ impl Pane {
             ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(1.0),
             (size * 1.30).ceil(),
         );
-        let (rect, response) = ui.allocate_exact_size(
-            ui.available_size().max(Vec2::splat(1.0)),
-            Sense::click_and_drag(),
-        );
+        let (id, rect) = ui.allocate_space(ui.available_size().max(Vec2::splat(1.0)));
+        // Reserve the gutter even before there is history so new output can't resize the PTY.
+        let mut terminal_rect = rect;
+        terminal_rect.max.x -= scrollbar::WIDTH.min((rect.width() - cell.x - 8.0).max(0.0));
+        let response = ui.interact(terminal_rect, id, Sense::click_and_drag());
         if active && keyboard_enabled {
             response.request_focus();
             ui.memory_mut(|memory| {
@@ -112,7 +116,7 @@ impl Pane {
             self.preedit.clear();
             self.composing = false;
         }
-        let content = rect.shrink(4.0);
+        let content = terminal_rect.shrink(4.0);
         let rows = (content.height() / cell.y).floor().clamp(1.0, 500.0) as u16;
         let cols = (content.width() / cell.x).floor().clamp(1.0, 1000.0) as u16;
         self.session.resize(rows, cols);
@@ -522,6 +526,15 @@ impl Pane {
             terminal.bottom();
             self.selection = None;
         }
+        let scrollbar_used = scrollbar::show(
+            ui,
+            Rect::from_min_max(egui::pos2(terminal_rect.right(), rect.top()), rect.max),
+            terminal.parser.screen_mut(),
+            palette,
+            &mut self.scrollbar_grab,
+            &mut self.scroll_fraction,
+            cell.y,
+        );
         let screen = terminal.parser.screen();
         let selection = self
             .selection
@@ -893,6 +906,7 @@ impl Pane {
         (
             response.clicked()
                 || response.drag_started()
+                || scrollbar_used
                 || response.secondary_clicked()
                 || response.clicked_by(egui::PointerButton::Middle),
             error,

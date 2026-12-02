@@ -251,6 +251,8 @@ pub struct Files {
     remote_home: Option<String>,
     selected_local: Option<PathBuf>,
     selected_remote: Option<remote::Entry>,
+    local_sort: FileSort,
+    remote_sort: FileSort,
     /// The local listing, filled on a worker thread.
     local: Arc<Mutex<LocalState>>,
     /// How the worker tells the UI there is something new to show.
@@ -327,6 +329,8 @@ impl Files {
             remote_home: None,
             selected_local: None,
             selected_remote: None,
+            local_sort: FileSort::default(),
+            remote_sort: FileSort::default(),
             local: Arc::new(Mutex::new(LocalState::default())),
             wake: wake(ctx),
             name: String::new(),

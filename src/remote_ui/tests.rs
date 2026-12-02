@@ -643,8 +643,9 @@ fn a_narrow_pane_makes_the_table_overflow_sideways() {
                             ui,
                             Palette::new(false),
                             &REMOTE_COLUMNS,
-                            &["名称", "大小", "权限", "修改时间"],
+                            &REMOTE_HEADERS,
                             width,
+                            &mut FileSort::default(),
                         );
                         egui::ScrollArea::vertical().max_height(120.0).show_rows(
                             ui,
@@ -666,6 +667,33 @@ fn a_narrow_pane_makes_the_table_overflow_sideways() {
         content > viewport,
         "content is {content} wide in a {viewport} viewport, so no bar would appear"
     );
+}
+
+#[test]
+fn file_sort_flips_direction_within_directory_and_file_groups() {
+    let folder = ("folder", true, 4096, Some(5));
+    let a = ("a", false, 1024, Some(1));
+    let b = ("b", false, 12, None);
+    let c = ("c", false, 1024, Some(2));
+    let rows = [&folder, &a, &b, &c];
+    let mut sort = FileSort::default();
+    let apply = |sort: &FileSort| {
+        let mut entries = rows;
+        sort.apply(&mut entries, |entry| (entry.1, entry.2, entry.3));
+        entries.map(|entry| entry.0)
+    };
+
+    assert_eq!(apply(&sort), ["folder", "a", "b", "c"]);
+    sort.select(SortColumn::Name);
+    assert_eq!(apply(&sort), ["folder", "c", "b", "a"]);
+    sort.select(SortColumn::Size);
+    assert_eq!(apply(&sort), ["folder", "b", "a", "c"]);
+    sort.select(SortColumn::Size);
+    assert_eq!(apply(&sort), ["folder", "a", "c", "b"]);
+    sort.select(SortColumn::Modified);
+    assert_eq!(apply(&sort), ["folder", "a", "c", "b"]);
+    sort.select(SortColumn::Modified);
+    assert_eq!(apply(&sort), ["folder", "c", "a", "b"]);
 }
 
 /// Opt-in probe for the 10k-row path; no fixed time assertion across hardware.

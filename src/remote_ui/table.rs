@@ -35,10 +35,70 @@ pub(super) const REMOTE_COLUMNS: Columns = Columns {
     time: 96.0,
 };
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SortColumn {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
+pub(super) const REMOTE_HEADERS: [(&str, Option<SortColumn>); 4] = [
+    ("名称", Some(SortColumn::Name)),
+    ("大小", Some(SortColumn::Size)),
+    ("权限", None),
+    ("修改时间", Some(SortColumn::Modified)),
+];
 #[cfg(unix)]
-pub(super) const LOCAL_HEADERS: [&str; 4] = ["名称", "大小", "权限", "修改时间"];
+pub(super) const LOCAL_HEADERS: [(&str, Option<SortColumn>); 4] = REMOTE_HEADERS;
 #[cfg(not(unix))]
-pub(super) const LOCAL_HEADERS: [&str; 3] = ["名称", "大小", "修改时间"];
+pub(super) const LOCAL_HEADERS: [(&str, Option<SortColumn>); 3] =
+    [REMOTE_HEADERS[0], REMOTE_HEADERS[1], REMOTE_HEADERS[3]];
+
+#[derive(Default)]
+pub(super) struct FileSort {
+    column: SortColumn,
+    descending: bool,
+}
+
+impl FileSort {
+    pub(super) fn select(&mut self, column: SortColumn) {
+        self.descending = self.column == column && !self.descending;
+        self.column = column;
+    }
+
+    /// The directory readers already supply rows in ascending name order.
+    pub(super) fn apply<T>(
+        &self,
+        entries: &mut [&T],
+        metadata: impl Fn(&T) -> (bool, u64, Option<u64>),
+    ) {
+        if self.column == SortColumn::Name && !self.descending {
+            return;
+        }
+        let files = entries.partition_point(|entry| metadata(entry).0);
+        let order = |cmp: std::cmp::Ordering| if self.descending { cmp.reverse() } else { cmp };
+        match self.column {
+            SortColumn::Name => {
+                entries[..files].reverse();
+                entries[files..].reverse();
+            }
+            SortColumn::Size => {
+                entries[files..].sort_by(|a, b| order(metadata(a).1.cmp(&metadata(b).1)))
+            }
+            SortColumn::Modified => entries.sort_by(|a, b| {
+                let (dir_a, _, time_a) = metadata(a);
+                let (dir_b, _, time_b) = metadata(b);
+                dir_b.cmp(&dir_a).then_with(|| {
+                    time_b
+                        .is_some()
+                        .cmp(&time_a.is_some())
+                        .then_with(|| order(time_a.cmp(&time_b)))
+                })
+            }),
+        }
+    }
+}
 
 pub(super) const COLUMN_GAP: f32 = 10.0;
 
@@ -90,6 +150,17 @@ pub(super) const MIN_TABLE_WIDTH: f32 = 420.0;
 pub(super) const MIN_FIELD_WIDTH: f32 = 90.0;
 
 pub(super) const ROW_HEIGHT: f32 = 18.0;
+
+pub(super) fn file_rows(height: f32, sort_changed: bool) -> egui::ScrollArea {
+    let rows = egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height((height - 24.0).max(50.0));
+    if sort_changed {
+        rows.vertical_scroll_offset(0.0)
+    } else {
+        rows
+    }
+}
 
 pub(super) fn table_row(
     ui: &mut egui::Ui,
@@ -212,21 +283,55 @@ pub(super) fn table_header(
     ui: &mut egui::Ui,
     p: Palette,
     columns: &Columns,
-    labels: &[&str],
+    labels: &[(&str, Option<SortColumn>)],
     width: f32,
-) {
-    let cells: Vec<Cell> = labels
-        .iter()
-        .enumerate()
-        .map(|(index, text)| Cell {
-            text: (*text).to_string(),
-            right: index > 0,
-            color: p.muted,
-            full: None,
-            icon: None,
-            link: false,
-        })
-        .collect();
-    table_row(ui, &cells, columns, false, width);
+    sort: &mut FileSort,
+) -> bool {
+    let (_, row) = ui.allocate_space(egui::vec2(width, ROW_HEIGHT));
+    let offsets = column_offsets(columns, row.width());
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let mut changed = false;
+    for (index, &(label, column)) in labels.iter().enumerate() {
+        let Some(rect) = column_rect(row, &offsets, index) else {
+            continue;
+        };
+        if let Some(column) = column {
+            let response = ui.interact(
+                rect,
+                ui.make_persistent_id(("file-sort", index)),
+                egui::Sense::click(),
+            );
+            if response.clicked() {
+                sort.select(column);
+                changed = true;
+            }
+            if response.hovered() || response.has_focus() {
+                ui.painter().rect_filled(rect, 2, p.raised);
+            }
+            response
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        let selected = column == Some(sort.column);
+        let text = if selected {
+            format!("{label} {}", if sort.descending { "↓" } else { "↑" })
+        } else {
+            label.to_owned()
+        };
+        let (x, align) = if index == 0 {
+            (rect.left() + 4.0, egui::Align2::LEFT_CENTER)
+        } else {
+            (rect.right() - 4.0, egui::Align2::RIGHT_CENTER)
+        };
+        let color = if selected { p.accent } else { p.muted };
+        ui.painter().with_clip_rect(rect).text(
+            egui::pos2(x, rect.center().y),
+            align,
+            text,
+            font.clone(),
+            color,
+        );
+    }
     ui.separator();
+    changed
 }

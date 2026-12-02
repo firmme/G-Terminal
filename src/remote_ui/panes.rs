@@ -100,7 +100,7 @@ impl Files {
         }
         let width = ui.available_width().max(MIN_TABLE_WIDTH);
         let height = list_height(ui);
-        let visible: Vec<_> = local
+        let mut visible: Vec<_> = local
             .entries
             .iter()
             .filter(|entry| self.show_hidden || !entry.name.starts_with('.'))
@@ -111,11 +111,19 @@ impl Files {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
                 ui.set_min_width(width);
-                table_header(ui, p, &LOCAL_COLUMNS, &LOCAL_HEADERS, width);
-                egui::ScrollArea::vertical()
+                let changed = table_header(
+                    ui,
+                    p,
+                    &LOCAL_COLUMNS,
+                    &LOCAL_HEADERS,
+                    width,
+                    &mut self.local_sort,
+                );
+                self.local_sort.apply(&mut visible, |entry| {
+                    (entry.directory, entry.size, entry.mtime)
+                });
+                file_rows(height, changed)
                     .id_salt("local-file-rows")
-                    .auto_shrink([false, false])
-                    .max_height((height - 24.0).max(50.0))
                     .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
                         for entry in visible[range].iter().copied() {
                             let path = PathBuf::from(&self.local_path).join(&entry.name);
@@ -313,7 +321,7 @@ impl Files {
         }
         let width = ui.available_width().max(MIN_TABLE_WIDTH);
         let height = list_height(ui);
-        let visible: Vec<_> = entries
+        let mut visible: Vec<_> = entries
             .iter()
             .filter(|entry| self.show_hidden || !entry.name.starts_with('.'))
             .collect();
@@ -323,17 +331,19 @@ impl Files {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
                 ui.set_min_width(width);
-                table_header(
+                let changed = table_header(
                     ui,
                     p,
                     &REMOTE_COLUMNS,
-                    &["名称", "大小", "权限", "修改时间"],
+                    &REMOTE_HEADERS,
                     width,
+                    &mut self.remote_sort,
                 );
-                egui::ScrollArea::vertical()
+                self.remote_sort.apply(&mut visible, |entry| {
+                    (entry.directory, entry.size, entry.mtime.map(u64::from))
+                });
+                file_rows(height, changed)
                     .id_salt("remote-file-rows")
-                    .auto_shrink([false, false])
-                    .max_height((height - 24.0).max(50.0))
                     .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
                         for entry in visible[range].iter().copied() {
                             let executable = entry.perms.is_some_and(|m| m & 0o111 != 0);
