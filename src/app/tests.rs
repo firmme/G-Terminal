@@ -1508,6 +1508,9 @@ fn a_background_tab_is_marked_until_it_is_looked_at() {
     use std::sync::atomic::Ordering;
     let ctx = egui::Context::default();
     let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    // The startup shell may still write its prompt while the test samples traffic.
+    let pane = &mut app.tabs[0].panes[0];
+    pane.session = Session::disconnected(pane.session.kind.clone(), app.settings.scrollback);
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     app.open_connecting_tab(SessionKind::Serial(SerialProfile {
@@ -1530,7 +1533,7 @@ fn a_background_tab_is_marked_until_it_is_looked_at() {
     app.active = 0;
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     assert!(
-        !tab_updated(&app.tabs[0], true),
+        !tab_updated(&app.tabs[0], false),
         "looking at the tab must clear the mark"
     );
     assert_eq!(app.tabs[0].seen_output, tab_output(&app.tabs[0]));
