@@ -9,6 +9,22 @@ if (-not $SkipBuild) {
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\build.ps1" -Release
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
 }
+if (-not $Executable) { $Executable = "$projectRoot\target\release\g-terminal.exe" }
+$Executable = (Resolve-Path -LiteralPath $Executable).Path
+if (-not ('GTerminalPackageIcon' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class GTerminalPackageIcon {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint ExtractIconEx(string path, int index, IntPtr large, IntPtr small, uint count);
+}
+'@
+}
+$iconCount = [GTerminalPackageIcon]::ExtractIconEx($Executable, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+if ($iconCount -eq 0 -or $iconCount -eq [uint32]::MaxValue) {
+    throw "The Windows executable has no readable application icon: $Executable"
+}
 $metadataJson = & cargo metadata --locked --format-version 1
 if ($LASTEXITCODE -ne 0) { throw 'Could not read Cargo dependency metadata.' }
 $metadata = $metadataJson | ConvertFrom-Json
@@ -16,8 +32,6 @@ $version = ($metadata.packages | Where-Object { $_.name -eq 'g-terminal' }).vers
 $packageName = "G-Terminal-$version-windows-x64"
 $packageDir = Join-Path $projectRoot "dist\$packageName"
 New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
-if (-not $Executable) { $Executable = "$projectRoot\target\release\g-terminal.exe" }
-$Executable = (Resolve-Path -LiteralPath $Executable).Path
 Copy-Item -LiteralPath $Executable -Destination (Join-Path $packageDir 'g-terminal.exe') -Force
 Copy-Item -LiteralPath "$projectRoot\README.md", "$projectRoot\LICENSE" -Destination $packageDir -Force
 $docsDir = Join-Path $packageDir 'docs'

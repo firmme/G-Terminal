@@ -2,14 +2,10 @@
 //!
 //! The `.ico` is generated from the same pixel code the window icon uses, so
 //! there is one definition of the mark, then compiled to a resource by the
-//! Windows SDK's `rc.exe`. No build dependency is involved: `winresource` and
-//! friends would have to shell out to a resource compiler anyway, and one that
-//! the GNU toolchain does not ship would turn a cosmetic asset into a build
-//! failure.
+//! Windows SDK's `rc.exe` (MSVC) or MinGW's `windres` (GNU).
 //!
-//! Everything here is best-effort. A missing or unusable resource compiler
-//! produces a warning and an executable without a file icon, never a failed
-//! build — the mingw toolchain is expected to work too.
+//! Local builds can run without a resource compiler. Windows packaging checks
+//! that the executable has an icon before creating a release archive.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,34 +20,59 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/appicon.rs");
 
-    // Only the MSVC linker is handed the resource. mingw wants a windres object
-    // rather than a `.res`, and going without a file icon beats failing to build.
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
-    match embed(&out) {
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    match embed(&out, &target_env) {
         Ok(resource) => println!("cargo:rustc-link-arg-bins={}", resource.display()),
-        Err(e) => println!("cargo:warning=no exe icon: {e}"),
+        Err(e) => {
+            println!("cargo:rerun-if-env-changed=PATH");
+            println!("cargo:warning=no exe icon: {e}");
+        }
     }
 }
 
-fn embed(out: &Path) -> Result<PathBuf, String> {
+fn embed(out: &Path, target_env: &str) -> Result<PathBuf, String> {
     std::fs::write(out.join("g-terminal.ico"), ico_bytes()).map_err(|e| e.to_string())?;
     let script = out.join("g-terminal.rc");
     std::fs::write(&script, "1 ICON \"g-terminal.ico\"\n").map_err(|e| e.to_string())?;
 
-    let rc = find_rc().ok_or("rc.exe not found in the Windows Kits")?;
-    let resource = out.join("g-terminal.res");
-    let status = Command::new(&rc)
+    let (mut compiler, resource) = match target_env {
+        "msvc" => {
+            let rc = find_rc().ok_or("rc.exe not found in the Windows Kits")?;
+            let res = out.join("g-terminal.res");
+            let mut command = Command::new(rc);
+            command
+                .arg("/nologo")
+                .arg(format!("/fo{}", res.display()))
+                .arg(&script);
+            (command, res)
+        }
+        "gnu" => {
+            let object = out.join("g-terminal-icon.o");
+            let mut command = Command::new("windres");
+            command
+                .args(["--output-format=coff", "--input"])
+                .arg(&script)
+                .arg("--output")
+                .arg(&object);
+            (command, object)
+        }
+        _ => {
+            return Err(format!(
+                "unsupported Windows target environment: {target_env}"
+            ));
+        }
+    };
+    let program = compiler.get_program().to_string_lossy().into_owned();
+    let status = compiler
         .current_dir(out)
-        .arg("/nologo")
-        .arg(format!("/fo{}", resource.display()))
-        .arg(&script)
         .status()
-        .map_err(|e| format!("could not run {}: {e}", rc.display()))?;
+        .map_err(|e| format!("could not run {program}: {e}"))?;
     if !status.success() {
-        return Err(format!("rc.exe exited with {status}"));
+        return Err(format!("{program} exited with {status}"));
     }
     Ok(resource)
 }
