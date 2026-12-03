@@ -38,6 +38,10 @@ foreach ($package in $metadata.packages | Sort-Object name,version) {
     }
 }
 [System.IO.File]::WriteAllLines((Join-Path $packageDir 'THIRD-PARTY-NOTICES.txt'), $notices)
+# Crate archives can carry timestamps before the ZIP epoch (1980), which makes
+# Compress-Archive fail; the copied files' mtimes carry no meaning.
+$stamp = Get-Date
+Get-ChildItem -LiteralPath $packageDir -Recurse -File | ForEach-Object { $_.LastWriteTime = $stamp }
 $archive = Join-Path $projectRoot "dist\$packageName.zip"
 Compress-Archive -LiteralPath $packageDir -DestinationPath $archive -Force
 $hash = Get-FileHash -LiteralPath $archive -Algorithm SHA256

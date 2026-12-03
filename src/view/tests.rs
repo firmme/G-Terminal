@@ -7,12 +7,103 @@ fn links_are_found_only_under_the_pointer() {
     assert_eq!(url, "https://example.com/a");
     assert_eq!((start, end), (4, 25));
     // A bare `www.` gets a scheme; the pointer has to be inside it.
-    let (url, _, _) = link_at("go to www.example.org now", 8).unwrap();
-    assert_eq!(url, "http://www.example.org");
+    let (text, _, _) = link_at("go to www.example.org now", 8).unwrap();
+    assert_eq!(text, "www.example.org");
+    assert_eq!(link_url(text), "http://www.example.org");
     assert!(link_at("go to www.example.org now", 2).is_none());
     // Trailing punctuation is not part of the link.
     let (url, _, _) = link_at("(http://a.test).", 2).unwrap();
     assert_eq!(url, "http://a.test");
+}
+
+#[test]
+fn context_menu_copies_the_highlight_from_the_right_click() {
+    for (line, query, label, expected) in [
+        (
+            "中文 www.example.org/path,",
+            "",
+            "复制链接",
+            "www.example.org/path",
+        ),
+        (
+            "中文 www.example.org/path,",
+            "",
+            "复制域名",
+            "www.example.org",
+        ),
+        ("中文 matched word", "matched", "复制匹配文本", "matched"),
+    ] {
+        let ctx = egui::Context::default();
+        let session =
+            Session::disconnected(g_terminal::session::SessionKind::Local("cmd".into()), 100);
+        session.terminal.locked().process(line.as_bytes());
+        let mut pane = Pane::new(900, session);
+
+        let run = |pane: &mut Pane, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 500.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        pane.show(
+                            ui,
+                            ViewOptions {
+                                query,
+                                ..true_options()
+                            },
+                        );
+                    });
+                },
+            )
+        };
+        let click = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let target = egui::pos2(60.0, 20.0);
+        run(&mut pane, vec![Event::PointerMoved(target)]);
+        for pressed in [true, false] {
+            run(
+                &mut pane,
+                vec![click(target, egui::PointerButton::Secondary, pressed)],
+            );
+        }
+
+        // Terminal output can change while the pointer moves into the menu.
+        pane.session.terminal.locked().clear_all();
+        let menu = run(&mut pane, vec![]);
+        let item = menu
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                (text.galley.text() == label)
+                    .then(|| text.galley.rect.translate(text.pos.to_vec2()).center())
+            })
+            .expect("highlight copy action is visible");
+        run(&mut pane, vec![Event::PointerMoved(item)]);
+        run(
+            &mut pane,
+            vec![click(item, egui::PointerButton::Primary, true)],
+        );
+        let output = run(
+            &mut pane,
+            vec![click(item, egui::PointerButton::Primary, false)],
+        );
+        assert!(
+            output.platform_output.commands.iter().any(|command| {
+                matches!(command, egui::OutputCommand::CopyText(text) if text == expected)
+            }),
+            "{label} should copy {expected}"
+        );
+    }
 }
 
 /// `less` turns on application cursor keys, and then only the SS3 spelling

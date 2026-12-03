@@ -15,6 +15,7 @@ pub struct Pane {
     pub id: u64,
     pub session: Session,
     selection: Option<((i64, u16), (i64, u16))>,
+    context_highlight: Option<ContextHighlight>,
     pub background_since: Option<std::time::Instant>,
     selection_epoch: u64,
     preedit: String,
@@ -41,6 +42,11 @@ mod tests;
 use gesture::*;
 use selection::*;
 
+enum ContextHighlight {
+    Link(String),
+    SearchMatch(String),
+}
+
 pub struct ViewOptions<'a> {
     pub active: bool,
     pub keyboard_enabled: bool,
@@ -58,6 +64,7 @@ impl Pane {
             id,
             session,
             selection: None,
+            context_highlight: None,
             background_since: None,
             selection_epoch: 0,
             preedit: String::new(),
@@ -157,19 +164,38 @@ impl Pane {
         let mouse_encoding = terminal.parser.screen().mouse_protocol_encoding();
         let mouse =
             mouse_mode != vt100::MouseProtocolMode::None && !ui.input(|i| i.modifiers.shift);
-        // The link under a screen position, when the application does not own
-        // the mouse. `Cmd`/`Ctrl`-click opens it.
-        let link_under = |screen: &vt100::Screen, pos: Pos2| -> Option<(String, u16, u16, u16)> {
-            if mouse {
+        let row_under = |screen: &vt100::Screen, pos: Pos2| {
+            let inside_grid = Rect::from_min_size(
+                content.min,
+                Vec2::new(f32::from(cols) * cell.x, f32::from(rows) * cell.y),
+            )
+            .intersect(content)
+            .contains(pos);
+            if mouse || !inside_grid {
                 return None;
             }
-            let (row, col) = pointer_cell(pos);
+            let (row, mut col) = pointer_cell(pos);
+            if screen
+                .cell(row, col)
+                .is_some_and(|c| c.is_wide_continuation())
+            {
+                col = col.saturating_sub(1);
+            }
             let (text, columns) = row_line(screen, row, cols);
-            link_at(&text, col as usize).and_then(|(url, start, end)| {
-                let start_col = *columns.get(start)?;
-                let end_col = *columns.get(end.saturating_sub(1))?;
-                Some((url, row, start_col, end_col))
-            })
+            let index = columns.iter().position(|&column| column == col)?;
+            Some((text, columns, row, index))
+        };
+        let link_under = |screen: &vt100::Screen, pos: Pos2| -> Option<(String, u16, u16, u16)> {
+            let (text, columns, row, index) = row_under(screen, pos)?;
+            let (link, start, end) = link_at(&text, index)?;
+            let end_col = columns[end - 1];
+            let wide = screen.cell(row, end_col).is_some_and(|c| c.is_wide());
+            Some((
+                link.to_owned(),
+                row,
+                columns[start],
+                end_col + u16::from(wide),
+            ))
         };
         let mut link = None;
         if response.hovered() {
@@ -231,9 +257,10 @@ impl Pane {
                 .then(|| response.interact_pointer_pos())
                 .flatten()
                 .and_then(|pos| link_under(terminal.parser.screen(), pos));
-            if let Some((url, ..)) = link_click {
+            if let Some((text, ..)) = link_click {
                 // Cmd/Ctrl-click opens the link instead of placing a caret.
-                match crate::remote_ui::open_url(&url) {
+                let url = link_url(&text);
+                match crate::remote_ui::open_url(url.as_ref()) {
                     Ok(()) => notice = Some(format!("已打开 {url}")),
                     Err(e) => error = Some(e),
                 }
@@ -536,6 +563,29 @@ impl Pane {
             cell.y,
         );
         let screen = terminal.parser.screen();
+        if response.secondary_clicked() {
+            self.context_highlight = response.interact_pointer_pos().and_then(|pos| {
+                let (text, columns, _, index) = row_under(screen, pos)?;
+                if let Some((link, ..)) = link_at(&text, index) {
+                    return Some(ContextHighlight::Link(link.to_owned()));
+                }
+                if query.is_empty() {
+                    return None;
+                }
+                let mut bytes = text.char_indices();
+                let (start, _) = bytes.nth(index)?;
+                let cell_chars = columns[index..]
+                    .iter()
+                    .take_while(|&&col| col == columns[index])
+                    .count();
+                let end = bytes
+                    .nth(cell_chars - 1)
+                    .map_or(text.len(), |(byte, _)| byte);
+                text.match_indices(query)
+                    .any(|(byte, matched)| byte < end && byte + matched.len() > start)
+                    .then(|| ContextHighlight::SearchMatch(query.to_owned()))
+            });
+        }
         let selection = self
             .selection
             .map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
@@ -649,16 +699,15 @@ impl Pane {
             for (text, rect, fg) in shaped_runs {
                 crate::shaping::draw(&text_painter, text.trim_end(), rect, size, fg);
             }
-            // Underline the link the pointer is over, on top of the text.
-            if let Some((_, row, start, end)) = &link {
-                let y = content.min.y + (*row as f32 + 1.0) * cell.y - 2.0;
-                let x0 = content.min.x + *start as f32 * cell.x;
-                let x1 = content.min.x + (*end as f32 + 1.0) * cell.x;
-                text_painter.line_segment(
-                    [egui::pos2(x0, y), egui::pos2(x1, y)],
-                    Stroke::new(1.0_f32, palette.accent),
-                );
-            }
+        }
+        if let Some((_, row, start, end)) = link {
+            let y = content.min.y + (f32::from(row) + 1.0) * cell.y - 2.0;
+            let x0 = content.min.x + f32::from(start) * cell.x;
+            let x1 = content.min.x + (f32::from(end) + 1.0) * cell.x;
+            text_painter.line_segment(
+                [egui::pos2(x0, y), egui::pos2(x1, y)],
+                Stroke::new(1.0_f32, palette.accent),
+            );
         }
         let (row, col) = screen.cursor_position();
         // A cleared/replaced image must not stay alive in the pane's GPU cache.
@@ -785,6 +834,31 @@ impl Pane {
                 use crate::icons::{Icon, icon_row};
                 let p = palette;
                 ui.set_min_width(240.0);
+                let mut copy = |ui: &mut egui::Ui, label, text: &str| {
+                    if icon_row(ui, Icon::Copy, label, None, p).clicked() {
+                        notice = Some(moved_message("复制", text));
+                        ui.ctx().copy_text(text.to_owned());
+                        ui.close();
+                    }
+                };
+                match &self.context_highlight {
+                    Some(ContextHighlight::Link(text)) => {
+                        let url = reqwest::Url::parse(&link_url(text)).ok();
+                        let domain = url.as_ref().and_then(reqwest::Url::domain);
+                        if domain != Some(text.as_str()) {
+                            copy(ui, "复制链接", text);
+                        }
+                        if let Some(domain) = domain {
+                            copy(ui, "复制域名", domain);
+                        }
+                        ui.separator();
+                    }
+                    Some(ContextHighlight::SearchMatch(text)) => {
+                        copy(ui, "复制匹配文本", text);
+                        ui.separator();
+                    }
+                    None => {}
+                }
                 if ui
                     .add_enabled_ui(selection.is_some(), |ui| {
                         icon_row(

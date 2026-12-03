@@ -77,10 +77,10 @@ pub(super) fn row_line(screen: &vt100::Screen, row: u16, cols: u16) -> (String, 
     (text, columns)
 }
 
-/// The URL covering character `index`, as `(url, start, end)` character
+/// The link covering character `index`, as `(text, start, end)` character
 /// indices. Only explicit `http(s)://` and `www.` links are taken, so ordinary
 /// words are not turned into links.
-pub(super) fn link_at(text: &str, index: usize) -> Option<(String, usize, usize)> {
+pub(super) fn link_at(text: &str, index: usize) -> Option<(&str, usize, usize)> {
     for marker in ["http://", "https://", "www."] {
         let mut from = 0;
         while let Some(found) = text[from..].find(marker) {
@@ -107,16 +107,18 @@ pub(super) fn link_at(text: &str, index: usize) -> Option<(String, usize, usize)
             let start_char = text[..start].chars().count();
             let end_char = text[..end].chars().count();
             if index >= start_char && index < end_char {
-                let raw = &text[start..end];
-                let url = if raw.starts_with("www.") {
-                    format!("http://{raw}")
-                } else {
-                    raw.to_string()
-                };
-                return Some((url, start_char, end_char));
+                return Some((&text[start..end], start_char, end_char));
             }
             from = end.max(start + 1);
         }
     }
     None
+}
+
+pub(super) fn link_url(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.starts_with("www.") {
+        format!("http://{text}").into()
+    } else {
+        text.into()
+    }
 }
