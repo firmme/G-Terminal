@@ -1,6 +1,6 @@
 //! Embeds the application icon in the executable.
 //!
-//! The `.ico` is generated from the same pixel code the window icon uses, so
+//! The `.ico` is generated from the same image the window icon uses, so
 //! there is one definition of the mark, then compiled to a resource by the
 //! Windows SDK's `rc.exe` (MSVC) or MinGW's `windres` (GNU).
 //!
@@ -19,6 +19,7 @@ const SIZES: [u32; 5] = [16, 24, 32, 48, 256];
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/appicon.rs");
+    println!("cargo:rerun-if-changed=assets/app-icon.png");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

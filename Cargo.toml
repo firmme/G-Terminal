@@ -1,6 +1,6 @@
 [package]
 name = "g-terminal"
-version = "0.4.18"
+version = "0.4.19"
 edition = "2024"
 rust-version = "1.88"
 description = "A native GPU terminal, built for Windows and designed for multiple platforms"
@@ -55,3 +55,6 @@ windows = { version = "=0.62.2", features = ["Win32_Graphics_Direct3D11", "Win32
 # port is distinguishable from a physical one.
 winreg = "0.10"
 
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

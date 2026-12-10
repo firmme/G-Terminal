@@ -30,7 +30,7 @@ const ICONSET: [(&str, u32); 10] = [
 ];
 
 /// Writes the application mark as the PNG set an `.iconset` directory expects.
-/// It is the same code-drawn [`appicon::pixels`] the window icon and the
+/// It is the same [`appicon::pixels`] the window icon and the
 /// Windows `.ico` use, so the mark has one definition.
 fn export_iconset(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;

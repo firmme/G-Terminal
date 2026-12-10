@@ -44,7 +44,7 @@ binary = os.path.join(macos_dir, "g-terminal")
 shutil.copy2("target/release/g-terminal", binary)
 os.chmod(binary, 0o755)
 
-# The Finder / Dock icon. The mark is code-drawn, so the app itself exports the
+# The Finder / Dock icon. The app exports
 # PNG set and `iconutil` packs it into the bundle's `.icns`.
 iconset = os.path.join(dist_dir, name + ".iconset")
 shutil.rmtree(iconset, ignore_errors=True)
