@@ -182,7 +182,7 @@ async fn authenticate(
     // OpenSSH client does without IdentitiesOnly.
     let mut candidates = Vec::new();
     if !profile.identity.trim().is_empty() {
-        candidates.push(crate::config::expand_home(&profile.identity));
+        candidates.push(crate::config::identity_path(&profile.identity));
     }
     for path in default_identities() {
         if !candidates.contains(&path) {

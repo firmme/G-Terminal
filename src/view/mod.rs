@@ -129,19 +129,6 @@ impl Pane {
         self.session.resize(rows, cols);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0, palette.bg);
-        painter.rect_stroke(
-            rect,
-            0,
-            Stroke::new(
-                1.0_f32,
-                if active {
-                    palette.accent.gamma_multiply(0.55)
-                } else {
-                    palette.line
-                },
-            ),
-            StrokeKind::Inside,
-        );
         let pointer_cell = |pos: Pos2| -> (u16, u16) {
             (
                 ((pos.y - content.min.y) / cell.y)

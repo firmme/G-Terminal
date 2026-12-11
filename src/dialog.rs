@@ -485,7 +485,7 @@ pub(crate) fn private_key_field(ui: &mut egui::Ui, value: &mut String, width: f3
                     && let Some(path) = rfd::FileDialog::new()
                         .set_title("选择 SSH 私钥文件")
                         .set_directory(
-                            g_terminal::config::expand_home(value)
+                            g_terminal::config::identity_path(value)
                                 .parent()
                                 .unwrap_or(std::path::Path::new(".")),
                         )
@@ -516,7 +516,7 @@ pub(crate) fn private_key_field(ui: &mut egui::Ui, value: &mut String, width: f3
             if value.trim().is_empty() {
                 None
             } else {
-                let path = g_terminal::config::expand_home(value);
+                let path = g_terminal::config::identity_path(value);
                 match std::fs::metadata(&path) {
                     Ok(info) if info.is_file() => None,
                     Ok(_) => Some("请选择私钥文件，当前路径是目录".into()),

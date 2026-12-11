@@ -34,6 +34,42 @@ pub(super) fn settings() -> Settings {
 
 impl App {
     pub(super) fn populate_screenshot_demo(&mut self) {
+        if std::env::var("GTERMINAL_SCREENSHOT_VIEW").as_deref() == Ok("new-tab") {
+            for (i, name) in [
+                "Build Demo",
+                "Cache Demo",
+                "Gateway Demo",
+                "Git Demo",
+                "Backup Demo",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.settings.profiles.push(RemoteProfile {
+                    name: name.into(),
+                    host: format!("192.0.2.{}", i + 30),
+                    user: "demo".into(),
+                    group: "演示环境".into(),
+                    ..Default::default()
+                });
+            }
+            self.settings.recent_connections = self
+                .settings
+                .profiles
+                .iter()
+                .cloned()
+                .map(SessionKind::Ssh)
+                .chain(
+                    self.settings
+                        .serial_profiles
+                        .iter()
+                        .cloned()
+                        .map(SessionKind::Serial),
+                )
+                .filter_map(|kind| recent_connection_key(&kind))
+                .collect();
+            return;
+        }
         let session = Session::disconnected(
             SessionKind::Local(self.settings.default_shell.clone()),
             self.settings.scrollback,

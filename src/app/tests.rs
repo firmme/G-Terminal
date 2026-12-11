@@ -1,10 +1,188 @@
 use super::*;
 use egui::{Event, Modifiers, RawInput, Rect, Vec2};
 
+fn app_with_local(ctx: &egui::Context, settings: Settings) -> App {
+    let mut app = App::from_settings(ctx, settings, None, None);
+    let shell = app.settings.default_shell.clone();
+    app.execute(Action::New(SessionKind::Local(shell)), ctx);
+    app
+}
+
+#[test]
+fn startup_opens_a_blank_tab_unless_it_restores_saved_tabs() {
+    let ctx = egui::Context::default();
+    let workspace = vec![SavedTab {
+        sessions: vec![SessionKind::Local(Settings::default().default_shell)],
+        layout: PaneLayout::Leaf(0),
+        focused: 0,
+    }];
+    for (restore_tabs, workspace, restores_session) in [
+        (true, vec![], false),
+        (false, workspace.clone(), false),
+        (true, workspace, true),
+    ] {
+        let settings = Settings {
+            restore_tabs,
+            workspace,
+            ..Settings::default()
+        };
+        let app = App::from_settings(&ctx, settings, None, None);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].panes.len(), usize::from(restores_session));
+        assert!(!app.has_live_sessions());
+    }
+}
+
+#[test]
+fn the_launcher_shows_local_shells_and_opens_a_tagged_recent_tile() {
+    let ctx = egui::Context::default();
+    let profile = RemoteProfile {
+        name: "Tagged host".into(),
+        host: "recent.example".into(),
+        group: "Work".into(),
+        color: "#ff9e64".into(),
+        ..Default::default()
+    };
+    let kind = SessionKind::Ssh(profile.clone());
+    let settings = Settings {
+        recent_connections: vec![recent_connection_key(&kind).unwrap()],
+        profiles: vec![profile],
+        ..Settings::default()
+    };
+    let mut app = App::from_settings(&ctx, settings, None, None);
+    let tab_id = app.tabs[0].id;
+    let size = Vec2::new(1280.0, 800.0);
+    frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        },
+        |ctx| app.render(ctx),
+    );
+    let label_rect = |label: &str, in_sidebar: bool| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text)
+                if text.galley.text() == label
+                    && (text.pos.x < 300.0) == in_sidebar
+                    && shape.clip_rect.contains(text.pos) =>
+            {
+                Some(Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            _ => None,
+        })
+    };
+    for shell in local_shells().iter().take(4) {
+        assert!(label_rect(&shell_label(&shell.value), false).is_some());
+    }
+    let sidebar_label = label_rect("Tagged host", true).unwrap();
+    let caption = label_rect("Tagged host", false).unwrap();
+    let tag = egui::Color32::from_rgb(0xff, 0x9e, 0x64);
+    let mut sidebar_icon = false;
+    let mut launcher_icon = false;
+    for shape in &output.shapes {
+        if let egui::Shape::Rect(stroke) = &shape.shape
+            && stroke.stroke.color == tag
+        {
+            let center = stroke.rect.center();
+            if center.x < sidebar_label.left() && sidebar_label.y_range().contains(center.y) {
+                sidebar_icon = true;
+            } else if center.y < caption.top() && (center.x - caption.center().x).abs() < 1.0 {
+                launcher_icon = true;
+            }
+        }
+    }
+    assert!(sidebar_icon && launcher_icon);
+    let pos = caption.center();
+    for events in [
+        vec![Event::PointerMoved(pos)],
+        vec![press(pos, true)],
+        vec![press(pos, false)],
+    ] {
+        frame(&mut app, &ctx, events, Modifiers::NONE, size);
+    }
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs[0].id, tab_id);
+    assert_eq!(app.login.unwrap().profile.host, "recent.example");
+}
+
+#[test]
+fn the_launcher_wraps_at_the_window_width_and_limits_only_recent_rows() {
+    let ctx = egui::Context::default();
+    let profiles: Vec<_> = (0..12)
+        .map(|i| RemoteProfile {
+            name: format!("Recent {i}"),
+            host: format!("recent-{i}.example"),
+            ..Default::default()
+        })
+        .collect();
+    let settings = Settings {
+        sidebar: false,
+        recent_connections: profiles
+            .iter()
+            .cloned()
+            .filter_map(|profile| recent_connection_key(&SessionKind::Ssh(profile)))
+            .collect(),
+        profiles,
+        ..Settings::default()
+    };
+    let mut app = App::from_settings(&ctx, settings, None, None);
+    let mut render = |width, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 800.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        )
+    };
+    let caption = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+            _ => None,
+        })
+    };
+    let wide = render(1280.0, vec![]);
+    assert_eq!(
+        caption(&wide, "Recent 0").unwrap().y,
+        caption(&wide, "Recent 8").unwrap().y
+    );
+    assert!(caption(&wide, "Recent 9").unwrap().y > caption(&wide, "Recent 8").unwrap().y);
+    assert!(caption(&wide, "Recent 11").is_some());
+
+    let narrow = render(470.0, vec![]);
+    let last_recent = caption(&narrow, "Recent 5").unwrap();
+    assert!(last_recent.y > caption(&narrow, "Recent 2").unwrap().y);
+    assert!(caption(&narrow, "Recent 6").is_none());
+    let last_shell = local_shells()
+        .last()
+        .expect("the test platform offers a shell");
+    let last_local = caption(&narrow, &shell_label(&last_shell.value)).unwrap();
+    assert!(last_local.y > last_recent.y);
+    assert!(narrow.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Rect(card)
+            if card.rect.contains(last_local) && card.rect.height() == 88.0
+                && shape.clip_rect.contains_rect(card.rect))
+    }));
+
+    render(
+        470.0,
+        vec![
+            key(Key::ArrowUp, Modifiers::NONE),
+            key(Key::Enter, Modifiers::NONE),
+        ],
+    );
+    assert_eq!(app.login.unwrap().profile.host, "recent-3.example");
+}
+
 #[test]
 fn connection_dialog_keeps_fields_and_footer_visible() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     app.remote_open = true;
     let input = || RawInput {
         screen_rect: Some(Rect::from_min_size(
@@ -38,7 +216,7 @@ fn settings_and_confirmation_fit_their_content() {
         ("确认退出", true, 380.0, 200.0),
     ] {
         let ctx = egui::Context::default();
-        let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+        let mut app = app_with_local(&ctx, Settings::default());
         app.settings_open = !confirmation;
         app.confirm_exit = confirmation;
         for _ in 0..12 {
@@ -61,9 +239,75 @@ fn settings_and_confirmation_fit_their_content() {
 }
 
 #[test]
+fn settings_navigation_scrolls_the_same_pane_as_the_mouse_wheel() {
+    let ctx = egui::Context::default();
+    let mut app = app_with_local(&ctx, Settings::default());
+    app.settings_open = true;
+    let mut render = |events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1000.0, 600.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.render(ctx),
+        )
+    };
+    let text_center = |output: &egui::FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text)
+                if text.galley.text() == label && shape.clip_rect.contains(text.pos) =>
+            {
+                Some(text.pos + text.galley.size() / 2.0)
+            }
+            _ => None,
+        })
+    };
+    for _ in 0..12 {
+        render(vec![]);
+    }
+    let output = render(vec![]);
+    assert!(text_center(&output, "自动检查更新").is_none());
+    let nav = text_center(&output, "启动与退出").unwrap();
+    for pressed in [true, false] {
+        render(vec![
+            Event::PointerMoved(nav),
+            Event::PointerButton {
+                pos: nav,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    for _ in 0..36 {
+        render(vec![]);
+    }
+    let output = render(vec![]);
+    assert_eq!(text_center(&output, "启动与退出"), Some(nav));
+    let update =
+        text_center(&output, "自动检查更新").expect("navigation scrolls to startup settings");
+    render(vec![Event::PointerMoved(update)]);
+    render(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 650.0),
+        modifiers: Modifiers::NONE,
+    }]);
+    for _ in 0..36 {
+        render(vec![]);
+    }
+    let output = render(vec![]);
+    assert_eq!(text_center(&output, "启动与退出"), Some(nav));
+    assert!(text_center(&output, "主题").is_some());
+}
+
+#[test]
 fn error_notification_preserves_terminal_grid_and_can_be_dismissed() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let screen = Vec2::new(1000.0, 700.0);
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![], Modifiers::NONE, screen);
@@ -130,7 +374,7 @@ fn error_notification_preserves_terminal_grid_and_can_be_dismissed() {
 #[test]
 fn new_remote_connection_reuses_only_the_focused_disconnected_pane() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     app.execute(Action::Split(Axis::Horizontal), &ctx);
     let tab_id = app.tabs[0].id;
     let focused = app.tabs[0].focused;
@@ -178,7 +422,7 @@ fn new_connection_keeps_live_pending_and_explicit_duplicate_tabs() {
     };
     for pending in [false, true] {
         let ctx = egui::Context::default();
-        let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+        let mut app = app_with_local(&ctx, Settings::default());
         if pending {
             app.tabs[0].panes[0].session = Session::connecting(remote(), app.settings.scrollback);
         }
@@ -191,7 +435,7 @@ fn new_connection_keeps_live_pending_and_explicit_duplicate_tabs() {
         ));
     }
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     app.tabs[0].panes[0].session = Session::disconnected(remote(), app.settings.scrollback);
     app.execute(Action::DuplicateSession(0), &ctx);
     assert_eq!(
@@ -217,6 +461,7 @@ fn exit_keep_tabs_choice_is_remembered_and_restores_disconnected_tabs() {
         Action::New(SessionKind::Local(app.settings.default_shell.clone())),
         &ctx,
     );
+    app.execute(Action::NewTab, &ctx);
     app.confirm_exit = true;
     let raw = |events| RawInput {
         screen_rect: Some(Rect::from_min_size(
@@ -254,7 +499,7 @@ fn exit_keep_tabs_choice_is_remembered_and_restores_disconnected_tabs() {
     let saved: Settings =
         serde_json::from_slice(&serde_json::to_vec(&app.settings).unwrap()).unwrap();
     assert!(saved.restore_tabs);
-    assert_eq!(saved.workspace.len(), 2);
+    assert_eq!(saved.workspace.len(), 1);
     app.confirm_exit = false;
     app.request_exit(&ctx);
     assert!(app.confirm_exit);
@@ -263,7 +508,7 @@ fn exit_keep_tabs_choice_is_remembered_and_restores_disconnected_tabs() {
         "reopening confirmation must retain the choice"
     );
     let restored = App::from_settings(&egui::Context::default(), saved, None, None);
-    assert_eq!(restored.tabs.len(), 2);
+    assert_eq!(restored.tabs.len(), 1);
     assert!(
         restored
             .tabs
@@ -276,7 +521,7 @@ fn exit_keep_tabs_choice_is_remembered_and_restores_disconnected_tabs() {
 #[test]
 fn login_opens_on_username_and_allows_tabbing_to_password() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     app.execute(
         Action::QuickConnect(quick_connect::parse("192.0.2.1").unwrap()),
@@ -326,7 +571,7 @@ fn login_opens_on_username_and_allows_tabbing_to_password() {
 #[test]
 fn connection_forms_choose_required_fields_and_refocus_on_reopen() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     app.remote_open = true;
     app.remote.host.clear();
@@ -399,7 +644,7 @@ fn copied_connection_text_contains_targets_but_no_key_paths() {
     assert!(list.contains("串口 | 设备 | COM9 | 57600 bps"));
     assert!(!list.contains("private/key/path"));
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, settings, None, None);
+    let mut app = app_with_local(&ctx, settings);
     let tab = tab_info(&app.tabs[app.active]);
     assert!(tab.contains("选项卡 |"));
     assert!(tab.contains("窗格 1（当前） |"));
@@ -414,7 +659,7 @@ fn copied_connection_text_contains_targets_but_no_key_paths() {
 #[test]
 fn nested_workspace_roundtrips_without_persisting_authentication() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     app.execute(Action::Split(Axis::Horizontal), &ctx);
     app.execute(Action::Split(Axis::Vertical), &ctx);
     assert_eq!(app.tabs[0].panes.len(), 3);
@@ -446,14 +691,12 @@ fn hovering_inactive_tabs_keeps_the_strip_geometry_stable() {
     for light_theme in [false, true] {
         for tagged in [false, true] {
             let ctx = egui::Context::default();
-            let mut app = App::from_settings(
+            let mut app = app_with_local(
                 &ctx,
                 Settings {
                     light_theme,
                     ..Settings::default()
                 },
-                None,
-                None,
             );
             app.execute(
                 Action::New(SessionKind::Local(app.settings.default_shell.clone())),
@@ -704,7 +947,7 @@ fn recent_connections_select_on_single_click_and_connect_on_double_click() {
 #[test]
 fn a_background_reconnect_indicator_reconnects_and_activates_its_tab() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let kind = app.tabs[0].panes[0].session.kind.clone();
     app.tabs[0].panes[0].session = Session::disconnected(kind.clone(), app.settings.scrollback);
     let previous = app.tabs[0].panes[0].session.terminal.clone();
@@ -892,7 +1135,7 @@ fn navigation_selection_is_one_clicked_row_and_survives_tab_changes() {
 fn the_status_button_enters_and_leaves_fullscreen() {
     for fullscreen in [false, true] {
         let ctx = egui::Context::default();
-        let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+        let mut app = app_with_local(&ctx, Settings::default());
         let size = Vec2::new(1280.0, 800.0);
         let mut render = |events| {
             let mut raw = RawInput {
@@ -1013,7 +1256,7 @@ fn navigation_search_keeps_focus_and_arrows_choose_a_saved_connection() {
 #[test]
 fn quick_credentials_never_enter_recent_or_saved_profiles() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     app.connection_filter = "alice:private-secret@example.org:2222".into();
     let target = quick_connect::parse(&app.connection_filter).unwrap();
     app.execute(Action::QuickConnect(target), &ctx);
@@ -1041,7 +1284,7 @@ fn quick_credentials_never_enter_recent_or_saved_profiles() {
 #[test]
 fn a_bare_ip_opens_credentials_without_starting_a_connection() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     app.execute(
         Action::QuickConnect(quick_connect::parse("192.0.2.1").unwrap()),
         &ctx,
@@ -1064,7 +1307,7 @@ fn a_bare_ip_opens_credentials_without_starting_a_connection() {
 #[test]
 fn activating_an_inactive_ssh_tab_does_not_reconnect_it() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let remote = SessionKind::Ssh(RemoteProfile {
         host: "example.org".into(),
         ..Default::default()
@@ -1083,7 +1326,7 @@ fn activating_an_inactive_ssh_tab_does_not_reconnect_it() {
 #[test]
 fn menu_exit_uses_the_existing_live_session_confirmation() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     app.execute(Action::Exit, &ctx);
     assert!(app.confirm_exit);
     assert!(!app.exit_confirmed);
@@ -1106,7 +1349,7 @@ fn benchmark_ui_frames() {
         scrollback: 50_000,
         ..Settings::default()
     };
-    let mut app = App::from_settings(&ctx, settings, None, None);
+    let mut app = app_with_local(&ctx, settings);
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     let mut samples = Vec::new();
@@ -1226,7 +1469,7 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
 #[test]
 fn workspace_routes_keyboard_splits_and_dialogs_without_leaking_commands() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     // `command` is what the accelerators are written against: it is Ctrl
     // on Windows and Cmd on macOS, and egui-winit sets both for Ctrl.
@@ -1239,6 +1482,18 @@ fn workspace_routes_keyboard_splits_and_dialogs_without_leaking_commands() {
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     frame(&mut app, &ctx, vec![key(Key::T, mods)], mods, size);
     assert_eq!(app.tabs.len(), 2);
+    assert!(app.tabs[1].panes.is_empty());
+    let tab_id = app.tabs[1].id;
+    frame(
+        &mut app,
+        &ctx,
+        vec![key(Key::Enter, Modifiers::NONE)],
+        Modifiers::NONE,
+        size,
+    );
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tabs[1].id, tab_id);
+    assert_eq!(app.tabs[1].panes.len(), 1);
     frame(&mut app, &ctx, vec![key(Key::D, mods)], mods, size);
     assert_eq!(app.tabs[1].panes.len(), 2);
     assert_eq!(app.tabs[1].focused, 1);
@@ -1331,7 +1586,7 @@ fn workspace_routes_keyboard_splits_and_dialogs_without_leaking_commands() {
 #[test]
 fn wheel_scrolls_history_and_restart_keeps_it() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     {
@@ -1403,7 +1658,7 @@ fn the_spinner_paints_its_whole_ring() {
 #[test]
 fn the_spinner_runs_only_while_a_connection_is_pending() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     assert!(!app.connecting());
@@ -1477,7 +1732,7 @@ fn the_resize_handle_stays_at_the_window_corner_and_drags_southeast() {
         return;
     }
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     for size in [Vec2::new(1280.0, 800.0), Vec2::new(900.0, 600.0)] {
         app.error = Some("An extra status row must not move the corner grip".into());
         for _ in 0..3 {
@@ -1507,7 +1762,7 @@ fn the_resize_handle_stays_at_the_window_corner_and_drags_southeast() {
 fn a_background_tab_is_marked_until_it_is_looked_at() {
     use std::sync::atomic::Ordering;
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     // The startup shell may still write its prompt while the test samples traffic.
     let pane = &mut app.tabs[0].panes[0];
     pane.session = Session::disconnected(pane.session.kind.clone(), app.settings.scrollback);
@@ -1561,7 +1816,7 @@ fn closes(ctx: &egui::Context, app: &mut App, size: Vec2) -> bool {
 #[test]
 fn closing_asks_first_while_a_session_is_live() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     app.settings.confirm_on_exit = true;
@@ -1577,14 +1832,65 @@ fn closing_asks_first_while_a_session_is_live() {
 #[test]
 fn closing_does_not_ask_when_nothing_is_connected() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     app.settings.confirm_on_exit = true;
     app.execute(Action::Disconnect, &ctx);
+    app.execute(Action::NewTab, &ctx);
+    app.execute(Action::NewTab, &ctx);
+    frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     assert!(!app.has_live_sessions());
     assert!(closes(&ctx, &mut app, size), "nothing live means it closes");
     assert!(!app.confirm_exit, "no dialog for a detached session");
+    app.snapshot();
+    assert_eq!(app.settings.workspace.len(), 1);
+    assert_eq!(app.settings.workspace[0].sessions.len(), 1);
+}
+
+#[test]
+fn recent_and_quick_connections_open_in_the_active_empty_tab() {
+    let ctx = egui::Context::default();
+    let kind = SessionKind::Ssh(RemoteProfile {
+        host: "recent.example".into(),
+        ..Default::default()
+    });
+    let settings = Settings {
+        recent_connections: vec![recent_connection_key(&kind).unwrap()],
+        ..Settings::default()
+    };
+    let mut app = app_with_local(&ctx, settings);
+    let size = Vec2::new(1280.0, 800.0);
+    app.execute(Action::NewTab, &ctx);
+    let recent_tab = app.tabs[1].id;
+    frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
+    frame(
+        &mut app,
+        &ctx,
+        vec![
+            key(Key::ArrowUp, Modifiers::NONE),
+            key(Key::Enter, Modifiers::NONE),
+        ],
+        Modifiers::NONE,
+        size,
+    );
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tabs[1].id, recent_tab);
+    assert_eq!(
+        recent_connection_key(&app.tabs[1].panes[0].session.kind),
+        recent_connection_key(&kind)
+    );
+    app.login = None;
+    app.login_target = None;
+    app.execute(Action::NewTab, &ctx);
+    let quick_tab = app.tabs[2].id;
+    app.execute(
+        Action::QuickConnect(quick_connect::parse("quick.example").unwrap()),
+        &ctx,
+    );
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.tabs[2].id, quick_tab);
+    assert_eq!(app.login_target, Some((quick_tab, app.tabs[2].panes[0].id)));
 }
 
 /// Enter commits an IME composition, and egui does not filter it out, so a
@@ -1594,7 +1900,7 @@ fn closing_does_not_ask_when_nothing_is_connected() {
 #[test]
 fn enter_does_not_save_a_form_while_a_candidate_list_is_open() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     app.execute(Action::Remote, &ctx);
@@ -1641,7 +1947,7 @@ fn enter_does_not_save_a_form_while_a_candidate_list_is_open() {
 #[test]
 fn the_toolbox_refuses_a_session_that_is_not_ssh() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     app.execute(Action::Toolbox, &ctx);
@@ -1665,7 +1971,7 @@ fn bitrates_use_decimal_units() {
 #[test]
 fn the_disconnect_shortcut_keeps_the_pane_and_reconnects() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     let before = app.tabs[0].panes[0].session.terminal.clone();
@@ -1703,7 +2009,7 @@ fn the_disconnect_shortcut_keeps_the_pane_and_reconnects() {
 #[test]
 fn a_shortcut_does_not_leak_its_text_into_the_session() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     app.execute(Action::Disconnect, &ctx);
@@ -1735,7 +2041,7 @@ fn a_shortcut_does_not_leak_its_text_into_the_session() {
 #[test]
 fn a_toast_stays_for_its_lifetime_then_goes() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     app.notify("已复制 3 个字符");
@@ -1755,7 +2061,7 @@ fn a_toast_stays_for_its_lifetime_then_goes() {
 #[test]
 fn a_failed_connection_reports_in_its_own_console() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     let before = app.tabs.len();
@@ -1788,7 +2094,7 @@ fn a_failed_connection_reports_in_its_own_console() {
 #[test]
 fn right_click_opens_the_console_menu_and_it_stays_open() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     let pos = egui::Pos2::new(700.0, 400.0);
@@ -1827,7 +2133,7 @@ fn right_click_opens_the_console_menu_and_it_stays_open() {
 #[test]
 fn serial_picker_and_form_open_without_touching_a_device() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
 
@@ -1864,7 +2170,7 @@ fn auto_hidden_sidebar_reveals_on_the_left_strip() {
         auto_hide_sidebar: true,
         ..Settings::default()
     };
-    let mut app = App::from_settings(&ctx, settings, None, None);
+    let mut app = app_with_local(&ctx, settings);
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     assert!(!app.sidebar_reveal, "the bar must start hidden");
@@ -1927,7 +2233,7 @@ fn press(pos: egui::Pos2, pressed: bool) -> Event {
 #[test]
 fn dragging_the_empty_bar_starts_a_window_drag() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     // The drag rect must exist for a frame before egui can hit-test against it.
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
@@ -1962,7 +2268,7 @@ fn dragging_the_empty_bar_starts_a_window_drag() {
 #[test]
 fn window_buttons_are_not_swallowed_by_the_drag_strip() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
     // Right to left from the panel's 4pt inner margin: close, then maximize.
@@ -1993,7 +2299,7 @@ fn window_buttons_are_not_swallowed_by_the_drag_strip() {
 #[test]
 fn pressing_a_window_edge_asks_the_platform_to_resize() {
     let ctx = egui::Context::default();
-    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    let mut app = app_with_local(&ctx, Settings::default());
     let size = Vec2::new(1280.0, 800.0);
     frame(&mut app, &ctx, vec![], Modifiers::NONE, size);
 

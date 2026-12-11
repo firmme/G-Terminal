@@ -31,6 +31,7 @@ pub struct Settings {
     /// Restore the tabs that were open when the program last closed, as
     /// disconnected panes: no shell is started and no host is contacted.
     pub restore_tabs: bool,
+    pub auto_check_updates: bool,
     /// Ask before closing the window while a session is still connected.
     pub confirm_on_exit: bool,
     /// Keep the navigation bar out of the layout and reveal it on hover.
@@ -70,6 +71,7 @@ impl Default for Settings {
             serial_background_timeout_minutes: 5,
             hide_dotfiles: true,
             restore_tabs: true,
+            auto_check_updates: true,
             confirm_on_exit: true,
             auto_hide_sidebar: false,
             workspace: Vec::new(),
@@ -122,6 +124,7 @@ impl Settings {
             serial_background_timeout_minutes,
             hide_dotfiles,
             restore_tabs,
+            auto_check_updates,
             confirm_on_exit,
             auto_hide_sidebar,
         );

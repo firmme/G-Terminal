@@ -5,238 +5,8 @@ use crate::icons::Icon;
 
 impl App {
     pub(super) fn dialogs(&mut self, ctx: &egui::Context, action: &mut Option<Action>) {
+        self.settings_window(ctx);
         let p = self.palette;
-        let mut open = self.settings_open;
-        let settings_focus = editing::window_focus(ctx, "settings", open);
-        let mut changed = false;
-        let auto_hide_before = self.settings.auto_hide_sidebar;
-        crate::dialog::Dialog::new("偏好设置", Icon::Settings, p)
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(620.0)
-            .show(ctx, |ui| {
-                ui.spacing_mut().interact_size.y = 24.0;
-                ui.spacing_mut().button_padding.y = 4.0;
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.spacing_mut().slider_width = 110.0;
-                ui.columns(2, |columns| {
-                    let left = &mut columns[0];
-                    crate::dialog::group_title(left, "外观", p);
-                    crate::dialog::setting_row(left, Icon::Sun, "主题", None, p, |ui| {
-                        let mut index = usize::from(self.settings.light_theme);
-                        if crate::dialog::segmented(
-                            ui,
-                            &[(Icon::Moon, "深色"), (Icon::Sun, "浅色")],
-                            &mut index,
-                            p,
-                        ) {
-                            self.settings.light_theme = index == 1;
-                            changed = true;
-                        }
-                    });
-                    crate::dialog::setting_row(left, Icon::FileText, "字号", None, p, |ui| {
-                        let font_size = ui.add(
-                            egui::Slider::new(&mut self.settings.font_size, 10.0..=28.0)
-                                .fixed_decimals(0),
-                        );
-                        settings_focus.request(ui, &font_size);
-                        changed |= font_size.changed();
-                    });
-                    crate::dialog::setting_row(left, Icon::Sidebar, "导航栏", None, p, |ui| {
-                        changed |=
-                            crate::dialog::switch(ui, &mut self.settings.sidebar, p).changed();
-                    });
-                    let sidebar = self.settings.sidebar;
-                    left.add_enabled_ui(sidebar, |ui| {
-                        crate::dialog::setting_row(
-                            ui,
-                            Icon::ChevronLeft,
-                            "自动隐藏",
-                            Some("导航栏平时收起，鼠标移到窗口左边缘时展开"),
-                            p,
-                            |ui| {
-                                changed |= crate::dialog::switch(
-                                    ui,
-                                    &mut self.settings.auto_hide_sidebar,
-                                    p,
-                                )
-                                .changed();
-                            },
-                        );
-                    });
-                    crate::dialog::group_title(left, "终端", p);
-                    crate::dialog::setting_row(
-                        left,
-                        Icon::History,
-                        "历史行数",
-                        Some("每个终端保留的回滚行数"),
-                        p,
-                        |ui| {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut self.settings.scrollback, 100..=50_000)
-                                        .logarithmic(true),
-                                )
-                                .changed();
-                        },
-                    );
-                    crate::dialog::setting_row(
-                        left,
-                        Icon::Copy,
-                        "选中即复制",
-                        Some("中键粘贴；按住 Shift 可在程序接管鼠标时强制选择"),
-                        p,
-                        |ui| {
-                            changed |=
-                                crate::dialog::switch(ui, &mut self.settings.copy_on_select, p)
-                                    .changed();
-                        },
-                    );
-                    crate::dialog::setting_row(
-                        left,
-                        Icon::Search,
-                        "搜索选中文字",
-                        Some("终端右键「搜索」使用的搜索引擎"),
-                        p,
-                        |ui| {
-                            egui::ComboBox::from_id_salt("search-engine")
-                                .width(110.0)
-                                .selected_text(search_engine_label(&self.settings.search_engine))
-                                .show_ui(ui, |ui| {
-                                    for (key, label, _) in SEARCH_ENGINES {
-                                        changed |= ui
-                                            .selectable_value(
-                                                &mut self.settings.search_engine,
-                                                key.to_string(),
-                                                label,
-                                            )
-                                            .changed();
-                                    }
-                                });
-                        },
-                    );
-
-                    let right = &mut columns[1];
-                    crate::dialog::group_title(right, "连接", p);
-                    crate::dialog::setting_row(
-                        right,
-                        Icon::Terminal,
-                        "默认 Shell",
-                        None,
-                        p,
-                        |ui| {
-                            egui::ComboBox::from_id_salt("default-shell")
-                                .width(130.0)
-                                .selected_text(shell_label(&self.settings.default_shell))
-                                .show_ui(ui, |ui| {
-                                    for shell in local_shells() {
-                                        changed |= ui
-                                            .selectable_value(
-                                                &mut self.settings.default_shell,
-                                                shell.value.clone(),
-                                                &shell.label,
-                                            )
-                                            .changed();
-                                    }
-                                });
-                        },
-                    );
-                    crate::dialog::setting_row(
-                        right,
-                        Icon::Serial,
-                        "串口后台断开",
-                        Some("标签在后台或窗口失焦超过设定时间后断开串口；切回时重新计时"),
-                        p,
-                        |ui| {
-                            changed |= crate::dialog::switch(
-                                ui,
-                                &mut self.settings.serial_background_timeout_enabled,
-                                p,
-                            )
-                            .changed();
-                            ui.add_enabled_ui(
-                                self.settings.serial_background_timeout_enabled,
-                                |ui| {
-                                    changed |= ui
-                                        .add(
-                                            egui::DragValue::new(
-                                                &mut self
-                                                    .settings
-                                                    .serial_background_timeout_minutes,
-                                            )
-                                            .range(1..=1440)
-                                            .suffix(" 分"),
-                                        )
-                                        .changed();
-                                },
-                            );
-                        },
-                    );
-                    crate::dialog::group_title(right, "文件", p);
-                    crate::dialog::setting_row(
-                        right,
-                        Icon::Folder,
-                        "隐藏点文件",
-                        Some("文件窗口默认不显示以 . 开头的文件"),
-                        p,
-                        |ui| {
-                            changed |=
-                                crate::dialog::switch(ui, &mut self.settings.hide_dotfiles, p)
-                                    .changed();
-                        },
-                    );
-                    crate::dialog::group_title(right, "启动与退出", p);
-                    crate::dialog::setting_row(
-                        right,
-                        Icon::Restart,
-                        "恢复上次标签",
-                        Some("只恢复标签布局，不会自动连接"),
-                        p,
-                        |ui| {
-                            changed |=
-                                crate::dialog::switch(ui, &mut self.settings.restore_tabs, p)
-                                    .changed();
-                        },
-                    );
-                    crate::dialog::setting_row(
-                        right,
-                        Icon::Power,
-                        "退出前确认",
-                        Some("仍有连接中的会话时，关闭窗口前先确认"),
-                        p,
-                        |ui| {
-                            changed |=
-                                crate::dialog::switch(ui, &mut self.settings.confirm_on_exit, p)
-                                    .changed();
-                        },
-                    );
-                });
-                ui.add_space(8.0);
-                ui.separator();
-                self.cloud_sync_settings(ui, ctx, p);
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let path = Settings::path().to_string_lossy().into_owned();
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), Sense::hover());
-                    icons::draw(ui.painter(), rect, Icon::FileCode, p.muted, 1.3);
-                    ui.add(egui::Label::new(hint(&path, p)).truncate());
-                    if icons::icon_button(ui, Icon::Copy, p, icons::Size::Row)
-                        .on_hover_text("复制配置文件路径")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(path);
-                    }
-                });
-            });
-        self.settings_open = open;
-        if self.settings.auto_hide_sidebar != auto_hide_before {
-            self.sidebar_pinned = !self.settings.auto_hide_sidebar;
-        }
-        if changed {
-            self.palette = Palette::new(self.settings.light_theme);
-            self.palette.apply(ctx, self.settings.light_theme);
-            self.settings_dirty_at = Some(std::time::Instant::now());
-        }
         let mut open = self.remote_open;
         let ssh_focus = editing::window_focus(
             ctx,
@@ -1009,8 +779,8 @@ impl App {
                             p,
                         );
                     });
-                    if let Some(tab) = self.tabs.get(self.active) {
-                        let session = &tab.panes[tab.focused].session;
+                    if let Some(pane) = self.tabs.get(self.active).and_then(Tab::focused_pane) {
+                        let session = &pane.session;
                         let mut shell = shortcut_shell(&session.kind);
                         ui.add_space(6.0);
                         ui.separator();
@@ -1026,7 +796,7 @@ impl App {
                             );
                             ui.label(RichText::new(session.kind.label()).strong().color(p.text));
                             if matches!(shell, ShortcutShell::Unknown | ShortcutShell::Ssh) {
-                                let id = egui::Id::new(("help-shell", tab.panes[tab.focused].id));
+                                let id = egui::Id::new(("help-shell", pane.id));
                                 let mut selected = ui
                                     .ctx()
                                     .data_mut(|data| data.get_temp::<ShortcutShell>(id))

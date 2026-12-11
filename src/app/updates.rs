@@ -8,6 +8,10 @@ impl App {
     /// Kicks off a background check and leaves the result in `update_status`.
     pub(super) fn check_updates(&mut self, ctx: &egui::Context) {
         self.update_open = true;
+        self.start_update_check(ctx);
+    }
+
+    pub(super) fn start_update_check(&self, ctx: &egui::Context) {
         let status = self.update_status.clone();
         {
             let mut state = status.locked();
@@ -25,6 +29,10 @@ impl App {
             *status.locked() = next;
             ctx.request_repaint();
         });
+    }
+
+    pub(super) fn update_available(&self) -> bool {
+        matches!(*self.update_status.locked(), update::Status::Available(_))
     }
 
     fn start_update(&mut self, ctx: &egui::Context, package: update::Package) {

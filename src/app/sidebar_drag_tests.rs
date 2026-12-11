@@ -209,12 +209,17 @@ fn imported_hosts_and_local_shells_drag_to_the_console_but_ignore_groups() {
         h.start_drag(source);
         let action = h.release(Pos2::new(700.0, 350.0)).expect("console drop");
         assert!(matches!(action, Action::New(_)));
+        let startup_tab = h.app.tabs[0].id;
         h.app.execute(action, &h.ctx);
+        assert_eq!(h.app.tabs.len(), 1);
+        assert_eq!(h.app.tabs[h.app.active].id, startup_tab);
         if source == "imported-a" {
             assert_eq!(h.app.login.as_ref().unwrap().profile.host, "192.0.2.2");
         } else {
-            assert_eq!(h.app.tabs.len(), 2);
-            assert_eq!(h.app.active, 1);
+            assert_eq!(
+                h.app.tabs[0].panes[0].session.kind.label(),
+                shell_label(&local_shells()[0].value)
+            );
         }
         assert_eq!(h.app.settings.groups.len(), 3);
     }

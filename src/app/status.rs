@@ -45,8 +45,10 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if let Some(t) = self.tabs.get(self.active) {
-                        let s = &t.panes[t.focused].session;
+                    if let Some(t) = self.tabs.get(self.active)
+                        && let Some(pane) = t.focused_pane()
+                    {
+                        let s = &pane.session;
                         let link = s.link();
                         let state = s.status.locked();
                         let (state_color, state_text) = if s.pending() {
@@ -186,6 +188,13 @@ impl App {
                             self.settings_open = true;
                         }
                         self.cloud_status_button(ui, p);
+                        if self.update_available()
+                            && icons::icon_button(ui, icons::Icon::Refresh, p, icons::Size::Row)
+                                .on_hover_text("有新版本可用")
+                                .clicked()
+                        {
+                            self.update_open = true;
+                        }
                         if icons::icon_button(ui, icons::Icon::Keyboard, p, icons::Size::Row)
                             .on_hover_text("快捷键")
                             .clicked()
@@ -217,9 +226,10 @@ impl App {
                                 *action = Some(next);
                             }
                         }
-                        if icons::icon_button(ui, icons::Icon::Search, p, icons::Size::Row)
-                            .on_hover_text(format!("查找输出 ({})", accel("Ctrl+Shift+F")))
-                            .clicked()
+                        if self.active_link().is_some()
+                            && icons::icon_button(ui, icons::Icon::Search, p, icons::Size::Row)
+                                .on_hover_text(format!("查找输出 ({})", accel("Ctrl+Shift+F")))
+                                .clicked()
                         {
                             self.search_open = true;
                             self.search_focus = true;

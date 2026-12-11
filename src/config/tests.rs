@@ -5,6 +5,27 @@ use super::ssh::*;
 use super::*;
 
 #[test]
+fn automatic_update_checks_default_on_and_can_be_disabled() {
+    assert!(Settings::parse(b"{}").unwrap().auto_check_updates);
+    let settings = Settings::parse(br#"{"auto_check_updates":false}"#).unwrap();
+    let saved = serde_json::to_vec(&settings).unwrap();
+    assert!(!Settings::parse(&saved).unwrap().auto_check_updates);
+}
+
+#[cfg(windows)]
+#[test]
+fn identity_paths_use_native_separators_without_trailing_slashes() {
+    let path = identity_path(r"C:\Users\example\\.ssh/oracle.key\");
+    assert_eq!(path.as_os_str(), r"C:\Users\example\.ssh\oracle.key");
+    let home = directories::UserDirs::new().unwrap();
+    let path = identity_path(r"~\.ssh/oracle.key\");
+    assert_eq!(
+        path.as_os_str(),
+        home.home_dir().join(r".ssh\oracle.key").as_os_str()
+    );
+}
+
+#[test]
 fn home_key_paths_round_trip_without_requiring_the_file() {
     let home = directories::UserDirs::new()
         .unwrap()

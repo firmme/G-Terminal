@@ -914,29 +914,23 @@ pub fn navigation_row(
                 p.accent.gamma_multiply(selected_fade),
             );
         }
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 13.0, rect.center().y),
+            Vec2::splat(15.0),
+        );
+        let painter = ui.painter();
         draw(
-            ui.painter(),
-            Rect::from_center_size(
-                Pos2::new(rect.left() + 13.0, rect.center().y),
-                Vec2::splat(15.0),
-            ),
+            painter,
+            icon_rect,
             icon,
-            if selected { p.text } else { p.muted },
+            tag.unwrap_or(if selected { p.text } else { p.muted }),
             1.3,
         );
-        // The connection's tag colour, as a dot at the end of the row.
-        let text_right = if let Some(tag) = tag {
-            ui.painter()
-                .circle_filled(Pos2::new(rect.right() - 9.0, rect.center().y), 3.5, tag);
-            rect.right() - 18.0
-        } else {
-            rect.right() - 4.0
-        };
         let mut job = egui::text::LayoutJob::simple(
             label.to_owned(),
             egui::FontId::proportional(14.0),
             p.text,
-            (text_right - rect.left() - 30.0).max(0.0),
+            (rect.width() - 34.0).max(0.0),
         );
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;

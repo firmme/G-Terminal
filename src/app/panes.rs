@@ -220,7 +220,11 @@ impl App {
                     && !ctx.memory(|memory| memory.has_focus(sidebar::connection_search_id()))
                     && !egui::DragAndDrop::has_payload_of_type::<sidebar::ConnectionDrag>(ctx);
                 let console_rect = ui.available_rect_before_wrap();
-                if let Some(t) = self.tabs.get_mut(self.active) {
+                if let Some(t) = self
+                    .tabs
+                    .get_mut(self.active)
+                    .filter(|t| !t.panes.is_empty())
+                {
                     let mut rects = vec![];
                     let rect = ui.available_rect_before_wrap();
                     layout_rects(&mut t.layout, rect, ui, t.id, 1, &mut rects);
@@ -256,16 +260,7 @@ impl App {
                     }
                     t.focused = focus;
                 } else {
-                    ui.centered_and_justified(|ui| {
-                        if ui
-                            .button(format!("+ 新建终端   {}", accel("Ctrl+Shift+T")))
-                            .clicked()
-                        {
-                            *action = Some(Action::New(SessionKind::Local(
-                                self.settings.default_shell.clone(),
-                            )));
-                        }
-                    });
+                    self.new_tab_page(ui, action, keyboard, p);
                 }
                 if workspace_available {
                     sidebar::console_drop_target(ui, console_rect, action, p);

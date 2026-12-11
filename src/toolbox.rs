@@ -8,8 +8,10 @@
 
 use crate::{editing, remote_ui::hint, theme::Palette};
 use eframe::egui::{self, RichText};
-use g_terminal::config::RemoteProfile;
-use std::path::Path;
+use g_terminal::config::{RemoteProfile, identity_path};
+use russh::keys::{self, PrivateKey};
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 /// The two prompt presets, kept verbatim so what runs is what was asked for.
 /// The outer heredoc is quoted, so none of this is expanded on the way out.
@@ -96,8 +98,8 @@ pub struct Toolbox {
     user: String,
     aliases: bool,
     key_login: bool,
-    /// The local public key to install, when one was found.
-    key: Option<String>,
+    /// The local public key to install, or why it could not be read.
+    key: Result<String, String>,
     prompt: Prompt,
     timezone_on: bool,
     timezone: String,
@@ -138,7 +140,7 @@ impl Toolbox {
 
     fn anything_selected(&self) -> bool {
         self.aliases
-            || (self.key_login && self.key.is_some())
+            || (self.key_login && self.key.is_ok())
             || self.prompt != Prompt::Keep
             || (self.timezone_on && self.timezone_ok())
             || self.ipv6
@@ -158,7 +160,7 @@ impl Toolbox {
             user_body.push_str(ALIASES);
         }
         if self.key_login
-            && let Some(key) = &self.key
+            && let Ok(key) = &self.key
         {
             user_body.push_str(&key_section(key));
         }
@@ -226,18 +228,12 @@ impl Toolbox {
                     .show(ui, |ui| {
                         let aliases = ui.checkbox(&mut self.aliases, "配置常用命令别名");
                         editing::focus_once(ui, &aliases, &mut self.focus_first);
-                        ui.horizontal(|ui| {
-                            let has_key = self.key.is_some();
-                            ui.add_enabled_ui(has_key, |ui| {
-                                ui.checkbox(
-                                    &mut self.key_login,
-                                    "免密登录（为连接用户写入本机公钥）",
-                                );
-                            });
-                            if !has_key {
-                                ui.label(hint("未找到本机公钥（~/.ssh/id_ed25519.pub 等）", p));
-                            }
+                        ui.add_enabled_ui(self.key.is_ok(), |ui| {
+                            ui.checkbox(&mut self.key_login, "免密登录（为连接用户写入本机公钥）");
                         });
+                        if let Err(message) = &self.key {
+                            ui.add(egui::Label::new(hint(message, p)).wrap());
+                        }
                         ui.horizontal(|ui| {
                             ui.label("命令提示符");
                             ui.selectable_value(&mut self.prompt, Prompt::Keep, "不修改");
@@ -314,29 +310,68 @@ fn valid_timezone(value: &str) -> bool {
 
 /// The public half of the key this profile would log in with, so it can be
 /// installed on the server. An explicit identity wins, then the usual names.
-fn find_public_key(identity: &str) -> Option<String> {
-    let mut candidates = Vec::new();
+fn find_public_key(identity: &str) -> Result<String, String> {
     let identity = identity.trim();
     if !identity.is_empty() {
-        if identity.ends_with(".pub") {
-            candidates.push(g_terminal::config::expand_home(identity));
-        } else {
-            candidates.push(g_terminal::config::expand_home(&format!("{identity}.pub")));
+        let configured = identity_path(identity);
+        if configured
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pub"))
+        {
+            return read_public_key(&configured)
+                .ok_or_else(|| format!("未找到可用的指定公钥：{}", configured.display()));
         }
-        // Never install an unrelated fallback key for an explicit identity.
-        return candidates.iter().find_map(|path| read_public_key(path));
+        return public_key_from_identity(&configured);
     }
     if let Some(home) = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()) {
-        for name in ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"] {
-            candidates.push(home.join(".ssh").join(name));
+        for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+            let path = home.join(".ssh").join(name);
+            let key = if path.exists() {
+                public_key_from_identity(&path).ok()
+            } else {
+                read_public_key(&public_key_path(&path))
+            };
+            if let Some(key) = key {
+                return Ok(key);
+            }
         }
     }
-    for path in candidates {
-        if let Some(key) = read_public_key(&path) {
-            return Some(key);
+    Err("未找到可用的默认 SSH 密钥（~/.ssh/id_ed25519 等）".into())
+}
+
+fn public_key_path(private_path: &Path) -> PathBuf {
+    let mut path = private_path.as_os_str().to_os_string();
+    path.push(".pub");
+    path.into()
+}
+
+fn public_key_from_identity(path: &Path) -> Result<String, String> {
+    let secret = std::fs::read_to_string(path)
+        .map(Zeroizing::new)
+        .map_err(|error| format!("无法读取指定私钥：{}（{error}）", path.display()))?;
+    // OpenSSH stores the public portion outside the encrypted data. Other key
+    // formats can be decoded directly when they have no passphrase.
+    let key = match PrivateKey::from_openssh(secret.trim())
+        .or_else(|_| keys::decode_secret_key(&secret, None))
+    {
+        Ok(key) => key,
+        Err(keys::Error::KeyIsEncrypted) => {
+            let public = public_key_path(path);
+            return read_public_key(&public).ok_or_else(|| {
+                format!(
+                    "无法直接提取此加密私钥的公钥：{}\n请使用配对的公钥文件：{}",
+                    path.display(),
+                    public.display()
+                )
+            });
         }
-    }
-    None
+        Err(_) => return Err(format!("无法识别私钥格式：{}", path.display())),
+    };
+    let mut public = key.public_key().clone();
+    public.set_comment("");
+    public
+        .to_openssh()
+        .map_err(|_| format!("无法从指定私钥导出公钥：{}", path.display()))
 }
 
 /// One line, and safe to drop inside single quotes in the remote script.
@@ -489,7 +524,7 @@ mod tests {
             focus_first: true,
             aliases: false,
             key_login: false,
-            key: Some("ssh-ed25519 AAAA test@host".into()),
+            key: Ok("ssh-ed25519 AAAA test@host".into()),
             prompt: Prompt::Keep,
             timezone_on: false,
             timezone: DEFAULT_TIMEZONE.into(),
@@ -616,7 +651,31 @@ mod tests {
         let script = toolbox.script();
         assert!(script.contains("sudo -- sh -c"));
         assert!(!script.contains("sudo -i"));
-        assert!(find_public_key("/nonexistent/g-terminal-explicit-key").is_none());
+        let message = find_public_key("/nonexistent/g-terminal-explicit-key").unwrap_err();
+        assert!(message.contains("无法读取指定私钥"));
+        assert!(message.contains("g-terminal-explicit-key"));
+    }
+
+    #[test]
+    fn an_openssh_private_key_supplies_its_public_key_without_a_sidecar() {
+        use russh::keys::ssh_key::{Algorithm, LineEnding, rand_core::OsRng};
+
+        let folder =
+            std::env::temp_dir().join(format!("gterminal-toolbox-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("oracle.key");
+        let mut rng = OsRng;
+        let mut private = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
+        let expected = private.public_key().to_openssh().unwrap();
+        private.set_comment("owner's OpenSSH key");
+        let encrypted = private.encrypt(&mut rng, "test passphrase").unwrap();
+        for key in [private, encrypted] {
+            let pem = key.to_openssh(LineEnding::LF).unwrap();
+            std::fs::write(&path, pem.as_bytes()).unwrap();
+            assert_eq!(find_public_key(&path.to_string_lossy()).unwrap(), expected);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(folder).unwrap();
     }
 
     #[test]

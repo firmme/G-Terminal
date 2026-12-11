@@ -40,12 +40,14 @@ pub(crate) fn accel(shortcut: &str) -> String {
 
 mod cloud_sync;
 mod dialogs;
+mod new_tab;
 mod notifications;
 mod panes;
 mod port_owner;
 use port_owner::*;
 mod quick_connect;
 mod screenshot_demo;
+mod settings;
 mod sidebar;
 mod status;
 mod titlebar;
@@ -119,10 +121,7 @@ fn connection_list_info(settings: &Settings) -> String {
 }
 
 fn tab_info(tab: &Tab) -> String {
-    let mut lines = vec![format!(
-        "选项卡 | {}",
-        tab.panes[tab.focused].session.kind.label()
-    )];
+    let mut lines = vec![format!("选项卡 | {}", tab.label())];
     for (index, pane) in tab.panes.iter().enumerate() {
         lines.push(format!(
             "窗格 {}{} | {} | {}",
@@ -150,6 +149,17 @@ struct Tab {
     seen_output: u64,
 }
 
+impl Tab {
+    fn focused_pane(&self) -> Option<&Pane> {
+        self.panes.get(self.focused)
+    }
+
+    fn label(&self) -> String {
+        self.focused_pane()
+            .map_or_else(|| "新建标签页".into(), |pane| pane.session.kind.label())
+    }
+}
+
 /// Bytes received by every pane of a tab, which only ever grows while a session
 /// is live.
 fn tab_output(tab: &Tab) -> u64 {
@@ -167,6 +177,7 @@ fn tab_updated(tab: &Tab, active: bool) -> bool {
 }
 #[derive(Clone)]
 enum Action {
+    NewTab,
     New(SessionKind),
     QuickConnect(quick_connect::Target),
     SaveConnection(SessionKind),
@@ -285,6 +296,7 @@ pub struct App {
     connection_filter: String,
     connection_candidate: Option<usize>,
     recent_profiles: Vec<SessionKind>,
+    new_tab_choice: usize,
     settings_dirty_at: Option<std::time::Instant>,
     search_open: bool,
     search: String,
@@ -339,7 +351,11 @@ impl App {
                 Err(e) => (Settings::default(), Some(e.to_string())),
             }
         };
-        Self::from_settings(ctx, settings, error, screenshot)
+        let app = Self::from_settings(ctx, settings, error, screenshot);
+        if app.settings.auto_check_updates && app.screenshot.is_none() {
+            app.start_update_check(ctx);
+        }
+        app
     }
     fn from_settings(
         ctx: &egui::Context,
@@ -389,6 +405,7 @@ impl App {
             connection_filter: String::new(),
             connection_candidate: None,
             recent_profiles: vec![],
+            new_tab_choice: 0,
             settings_dirty_at: None,
             search_open: false,
             search: String::new(),
@@ -433,10 +450,7 @@ impl App {
             app.populate_screenshot_demo();
         }
         if app.tabs.is_empty() {
-            app.execute(
-                Action::New(SessionKind::Local(app.settings.default_shell.clone())),
-                ctx,
-            );
+            app.execute(Action::NewTab, ctx);
         }
         if capture_view.as_deref() == Some("login") {
             let mut login = Login::new(
@@ -539,6 +553,17 @@ impl App {
     /// identity and split tree, but start a fresh screen for the new host.
     fn new_connection_target(&mut self, kind: SessionKind, reuse: bool) -> (u64, u64) {
         if reuse
+            && let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.panes.is_empty()
+        {
+            self.next_id += 1;
+            tab.panes.push(Pane::new(
+                self.next_id,
+                Session::connecting(kind, self.settings.scrollback),
+            ));
+            return (tab.id, self.next_id);
+        }
+        if reuse
             && !matches!(kind, SessionKind::Local(_))
             && let Some(tab) = self.tabs.get_mut(self.active)
             && let Some(pane) = tab.panes.get_mut(tab.focused)
@@ -580,6 +605,29 @@ impl App {
             }
             kind => self.connect_pane(tab_id, pane_id, kind, ctx),
         }
+    }
+
+    fn recent_connection(&self, key: &str) -> Option<SessionKind> {
+        self.recent_profiles
+            .iter()
+            .cloned()
+            .chain(
+                self.settings
+                    .profiles
+                    .iter()
+                    .chain(&self.settings.ssh_config_profiles)
+                    .cloned()
+                    .map(SessionKind::Ssh),
+            )
+            .chain(
+                self.settings
+                    .serial_profiles
+                    .iter()
+                    .cloned()
+                    .map(SessionKind::Serial),
+            )
+            .find(|kind| recent_connection_key(kind).as_deref() == Some(key))
+            .or_else(|| quick_connect::from_recent_key(key))
     }
     /// States what is about to be connected to, after blank lines that keep it
     /// apart from the previous run of output. A screen with nothing on it is
@@ -800,6 +848,7 @@ impl App {
         self.settings.workspace = self
             .tabs
             .iter()
+            .filter(|t| !t.panes.is_empty())
             .map(|t| SavedTab {
                 sessions: t.panes.iter().map(|p| p.session.kind.clone()).collect(),
                 layout: t.layout.clone(),
@@ -864,6 +913,13 @@ impl App {
                 }
                 let was_inactive = self.active != index;
                 self.active = index;
+                if self.tabs[index].panes.is_empty() {
+                    self.new_tab_choice = 0;
+                    self.search_open = false;
+                    ctx.memory_mut(|memory| {
+                        memory.surrender_focus(sidebar::connection_search_id())
+                    });
+                }
                 if was_inactive
                     && self.tabs[index].panes.iter().any(|pane| {
                         matches!(pane.session.kind, SessionKind::Local(_))
@@ -985,8 +1041,8 @@ impl App {
                 Err(error) => self.error = Some(format!("无法定位程序：{error}")),
             },
             Action::DuplicateSession(i) => {
-                if let Some(tab) = self.tabs.get(i) {
-                    let kind = tab.panes[tab.focused].session.kind.clone();
+                if let Some(pane) = self.tabs.get(i).and_then(Tab::focused_pane) {
+                    let kind = pane.session.kind.clone();
                     self.new_session(kind, ctx, false);
                 }
             }
@@ -1007,12 +1063,26 @@ impl App {
                     self.notify("已复制连接列表");
                 }
             }
+            Action::NewTab => {
+                self.next_id += 1;
+                self.tabs.push(Tab {
+                    id: self.next_id,
+                    panes: Vec::new(),
+                    focused: 0,
+                    layout: PaneLayout::Leaf(0),
+                    seen_output: 0,
+                });
+                self.active = self.tabs.len() - 1;
+                self.new_tab_choice = 0;
+                self.search_open = false;
+                ctx.memory_mut(|memory| memory.surrender_focus(sidebar::connection_search_id()));
+            }
             Action::New(kind) => self.new_session(kind, ctx, true),
             Action::Split(axis) => {
                 if self
                     .tabs
                     .get(self.active)
-                    .is_some_and(|t| t.panes.len() < 32)
+                    .is_some_and(|t| !t.panes.is_empty() && t.panes.len() < 32)
                 {
                     let connection = self.tabs[self.active].panes[self.tabs[self.active].focused]
                         .session
@@ -1045,10 +1115,7 @@ impl App {
             }
             Action::CloseTab(i) => {
                 if i < self.tabs.len() {
-                    let label = self.tabs[i].panes[self.tabs[i].focused]
-                        .session
-                        .kind
-                        .label();
+                    let label = self.tabs[i].label();
                     self.tabs.remove(i);
                     if self.active > i {
                         self.active -= 1;
@@ -1069,9 +1136,14 @@ impl App {
             }
             Action::CloseDisconnectedTabs => {
                 let before = self.tabs.len();
+                let active_id = self.tabs.get(self.active).map(|tab| tab.id);
                 self.tabs
-                    .retain(|tab| tab_link(tab) != SessionStatus::Detached);
-                self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                    .retain(|tab| tab_link(tab) != Some(SessionStatus::Detached));
+                self.active = self
+                    .tabs
+                    .iter()
+                    .position(|tab| Some(tab.id) == active_id)
+                    .unwrap_or_else(|| self.active.min(self.tabs.len().saturating_sub(1)));
                 self.notify(format!("已关闭 {} 个断开的标签", before - self.tabs.len()));
             }
             Action::CheckUpdates => self.check_updates(ctx),
@@ -1087,7 +1159,7 @@ impl App {
                 }
             }
             Action::Restart => {
-                if let Some(t) = self.tabs.get(self.active) {
+                if let Some(t) = self.tabs.get(self.active).filter(|t| !t.panes.is_empty()) {
                     let tab_id = t.id;
                     let kind = t.panes[t.focused].session.kind.clone();
                     let pane_id = t.panes[t.focused].id;
@@ -1123,8 +1195,7 @@ impl App {
                 }
             }
             Action::Disconnect => {
-                if let Some(tab) = self.tabs.get(self.active) {
-                    let pane = &tab.panes[tab.focused];
+                if let Some(pane) = self.tabs.get(self.active).and_then(Tab::focused_pane) {
                     let pending = pane.session.pending();
                     let kind = pane.session.kind.clone();
                     let pane_id = pane.id;
@@ -1275,16 +1346,13 @@ impl App {
                     {
                         if modifiers.command && modifiers.shift {
                             match key {
-                                Key::T => {
-                                    action = Some(Action::New(SessionKind::Local(
-                                        self.settings.default_shell.clone(),
-                                    )))
-                                }
+                                Key::T => action = Some(Action::NewTab),
                                 Key::W => action = Some(Action::ClosePane),
                                 Key::D => action = Some(Action::Split(Axis::Horizontal)),
                                 Key::E => action = Some(Action::Split(Axis::Vertical)),
                                 Key::F => {
-                                    self.search_open = !self.search_open;
+                                    self.search_open =
+                                        self.active_link().is_some() && !self.search_open;
                                     self.search_focus = self.search_open;
                                 }
                                 Key::B => self.settings.sidebar = !self.settings.sidebar,
@@ -1306,7 +1374,9 @@ impl App {
                             return false;
                         }
                         if modifiers.alt && *key == Key::ArrowRight {
-                            if let Some(t) = self.tabs.get_mut(self.active) {
+                            if let Some(t) = self.tabs.get_mut(self.active)
+                                && !t.panes.is_empty()
+                            {
                                 t.focused = (t.focused + 1) % t.panes.len();
                             }
                             return false;
@@ -1379,20 +1449,15 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
     fn find(&mut self, next: bool) {
-        if let Some(t) = self.tabs.get_mut(self.active) {
+        if let Some(pane) = self.tabs.get(self.active).and_then(Tab::focused_pane) {
             if !next {
-                self.search_hits = t.panes[t.focused]
-                    .session
-                    .terminal
-                    .locked()
-                    .find_all(&self.search);
+                self.search_hits = pane.session.terminal.locked().find_all(&self.search);
                 self.search_index = 0;
             } else if !self.search_hits.is_empty() {
                 self.search_index = (self.search_index + 1) % self.search_hits.len();
             }
             if let Some((offset, _)) = self.search_hits.get(self.search_index) {
-                t.panes[t.focused]
-                    .session
+                pane.session
                     .terminal
                     .locked()
                     .parser
@@ -1593,16 +1658,17 @@ fn connect_target(kind: &SessionKind) -> Option<String> {
 }
 
 /// A tab shows the state of its least healthy pane.
-fn tab_link(tab: &Tab) -> SessionStatus {
+fn tab_link(tab: &Tab) -> Option<SessionStatus> {
+    tab.focused_pane()?;
     let mut worst = SessionStatus::Live;
     for pane in &tab.panes {
         match pane.session.link() {
-            SessionStatus::Lost => return SessionStatus::Lost,
+            SessionStatus::Lost => return Some(SessionStatus::Lost),
             SessionStatus::Detached => worst = SessionStatus::Detached,
             SessionStatus::Live => {}
         }
     }
-    worst
+    Some(worst)
 }
 
 /// A name for a duplicated connection: `<base> 副本`, numbered when that name

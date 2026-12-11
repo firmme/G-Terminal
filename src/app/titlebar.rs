@@ -100,18 +100,15 @@ impl App {
                         brand_menu_button(ui, p, capture_menu, |ui| {
                             ui.set_width(292.0);
                             // New sessions: the most used entries, as tiles.
-                            let local = Action::New(SessionKind::Local(
-                                self.settings.default_shell.clone(),
-                            ));
                             let mut picked = None;
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 for (icon, caption, tip, a) in [
                                     (
-                                        icons::Icon::Terminal,
-                                        "终端",
-                                        format!("新建终端 ({})", accel("Ctrl+Shift+T")),
-                                        local,
+                                        icons::Icon::Plus,
+                                        "标签页",
+                                        format!("新建标签页 ({})", accel("Ctrl+Shift+T")),
+                                        Action::NewTab,
                                     ),
                                     (
                                         icons::Icon::Host,
@@ -138,7 +135,8 @@ impl App {
                                 }
                             });
                             menu_heading(ui, "当前会话", p);
-                            let live = self.active_link() == Some(SessionStatus::Live);
+                            let link = self.active_link();
+                            let live = link == Some(SessionStatus::Live);
                             if live
                                 && icons::icon_row(
                                     ui,
@@ -151,7 +149,7 @@ impl App {
                             {
                                 picked = Some(Action::Disconnect);
                             }
-                            if (!live || !self.active_is_remote())
+                            if link.is_some() && (!live || !self.active_is_remote())
                                 && icons::icon_row(
                                     ui,
                                     icons::Icon::Reconnect,
@@ -163,7 +161,7 @@ impl App {
                             {
                                 picked = Some(Action::Restart);
                             }
-                            if icons::icon_row(
+                            if link.is_some() && icons::icon_row(
                                 ui,
                                 icons::Icon::Search,
                                 "查找输出",
@@ -198,7 +196,8 @@ impl App {
                                         Action::ClosePane,
                                     ),
                                 ] {
-                                    if icons::tile(ui, icon, caption, p).on_hover_text(tip).clicked() {
+                                    let enabled = link.is_some() || matches!(a, Action::ClosePane) && !self.tabs.is_empty();
+                                    if ui.add_enabled_ui(enabled, |ui| icons::tile(ui, icon, caption, p).on_hover_text(tip)).inner.clicked() {
                                         picked = Some(a);
                                     }
                                 }
@@ -349,6 +348,9 @@ impl App {
                                     ui.horizontal(|ui| {
                                         for (i, t) in self.tabs.iter().enumerate() {
                                             let updated = tab_updated(t, i == self.active);
+                                            let kind = t.focused_pane().map(|pane| &pane.session.kind);
+                                            let link = tab_link(t);
+                                            let tab_color = kind.and_then(|kind| connection_color(kind, &self.settings.group_colors));
                                             ui.push_id(t.id, |ui| {
                                                 let hit_id = ui.id().with("tab-hit");
                                                 let hovered = ui
@@ -357,10 +359,7 @@ impl App {
                                                     .is_some_and(|r| r.hovered());
                                                 let active = i == self.active;
                                                 let base = if active { p.raised } else { p.panel };
-                                                let (fill, stroke) = match connection_color(
-                                                    &t.panes[t.focused].session.kind,
-                                                    &self.settings.group_colors,
-                                                ) {
+                                                let (fill, stroke) = match tab_color {
                                                     Some(color) => (
                                                         blend(
                                                             base,
@@ -419,24 +418,25 @@ impl App {
                                                                 icons::draw(
                                                                     ui.painter(),
                                                                     dot.shrink(1.0),
-                                                                    sidebar::kind_icon(&t.panes[t.focused].session.kind),
+                                                                    kind.map_or(icons::Icon::Plus, sidebar::kind_icon),
                                                                     if active { p.text } else { p.muted },
                                                                     1.3,
                                                                 );
-                                                                let badge = dot.right_bottom() - egui::vec2(2.5, 2.5);
-                                                                ui.painter().circle_filled(badge, 4.0, fill);
-                                                                ui.painter().circle_filled(
-                                                                    badge,
-                                                                    2.8,
-                                                                    link_color(tab_link(t), p),
-                                                                );
+                                                                if let Some(link) = link {
+                                                                    let badge = dot.right_bottom() - egui::vec2(2.5, 2.5);
+                                                                    ui.painter().circle_filled(badge, 4.0, fill);
+                                                                    ui.painter().circle_filled(badge, 2.8, link_color(link, p));
+                                                                }
                                                             }
                                                             if state_response.clicked() && reconnect {
                                                                 *action = Some(Action::ReconnectTab(i));
                                                             } else if state_response.clicked() && !active {
                                                                 *action = Some(Action::ActivateTab(i));
                                                             }
-                                                            state_response.on_hover_text(if reconnect { "点击重新连接" } else { tab_link(t).describe() });
+                                                            state_response.on_hover_text(if reconnect { "点击重新连接" } else { link.map_or("新建标签页", SessionStatus::describe) });
+                                                            if kind.is_none() {
+                                                                ui.label(RichText::new("新建标签页").strong().color(if active { p.text } else { p.muted }));
+                                                            }
                                                             for (index, pane) in
                                                                 t.panes.iter().enumerate()
                                                             {
@@ -513,24 +513,21 @@ impl App {
                                                             ));
                                                         });
                                                         let Some(rect) = hit else { return };
-                                                            let full_title = t.panes[t.focused]
-                                                                .session
-                                                                .terminal
-                                                                .locked()
-                                                                .title()
-                                                                .to_string();
+                                                            let tooltip = if let (Some(pane), Some(link)) = (t.focused_pane(), link) {
+                                                                let full_title = pane.session.terminal.locked().title().to_string();
+                                                                format!(
+                                                                    "{}{} · {} · {} 个窗格 · 中键关闭",
+                                                                    t.label(),
+                                                                    if full_title.is_empty() { String::new() } else { format!(" · {full_title}") },
+                                                                    link.describe(),
+                                                                    t.panes.len(),
+                                                                )
+                                                            } else {
+                                                                "新建标签页 · 中键关闭".into()
+                                                            };
                                                             let r = ui
                                                                 .interact(rect, hit_id, Sense::click())
-                                                                .on_hover_text(format!(
-                                                                "{}{} · {} · {} 个窗格 · 中键关闭",
-                                                                t.panes[t.focused]
-                                                                    .session
-                                                                    .kind
-                                                                    .label(),
-                                                                if full_title.is_empty() { String::new() } else { format!(" · {full_title}") },
-                                                                tab_link(t).describe(),
-                                                                t.panes.len()
-                                                            ));
+                                                                .on_hover_text(tooltip);
                                                         if r.clicked() {
                                                             *action = Some(Action::ActivateTab(i));
                                                         }
@@ -543,25 +540,25 @@ impl App {
                                                             let disconnected =
                                                                 self.tabs.iter().any(|tab| {
                                                                     tab_link(tab)
-                                                                        == SessionStatus::Detached
+                                                                        == Some(SessionStatus::Detached)
                                                                 });
                                                             for (icon, text, enabled, a) in [
                                                                 (
                                                                     icons::Icon::SplitHorizontal,
                                                                     "左右分屏",
-                                                                    true,
+                                                                    kind.is_some(),
                                                                     Action::Split(Axis::Horizontal),
                                                                 ),
                                                                 (
                                                                     icons::Icon::SplitVertical,
                                                                     "上下分屏",
-                                                                    true,
+                                                                    kind.is_some(),
                                                                     Action::Split(Axis::Vertical),
                                                                 ),
                                                                 (
                                                                     icons::Icon::Plus,
                                                                     "复制会话",
-                                                                    true,
+                                                                    kind.is_some(),
                                                                     Action::DuplicateSession(i),
                                                                 ),
                                                                 (
@@ -605,10 +602,7 @@ impl App {
                                                     });
                                                 if active {
                                                     let rect = tab_frame.response.rect;
-                                                    let accent = connection_color(
-                                                        &t.panes[t.focused].session.kind,
-                                                        &self.settings.group_colors,
-                                                    ).unwrap_or(p.accent);
+                                                    let accent = tab_color.unwrap_or(p.accent);
                                                     ui.painter().rect_filled(
                                                         Rect::from_min_max(
                                                             egui::pos2(rect.left(), rect.bottom() - 2.5),
@@ -624,12 +618,10 @@ impl App {
                                 });
                         });
                         if icons::icon_button(ui, icons::Icon::Plus, p, icons::Size::Button)
-                            .on_hover_text("新建终端")
+                            .on_hover_text(format!("新建标签页 ({})", accel("Ctrl+Shift+T")))
                             .clicked()
                         {
-                            *action = Some(Action::New(SessionKind::Local(
-                                self.settings.default_shell.clone(),
-                            )));
+                            *action = Some(Action::NewTab);
                         }
                         let cursor = ui.cursor().min;
                         if cursor.x < buttons_left {
@@ -664,15 +656,18 @@ impl App {
         if self.screenshot.is_some() {
             return;
         }
-        let shell = self.tabs.get(self.active).map(|tab| {
-            let pane = &tab.panes[tab.focused];
-            let title = pane.session.terminal.locked().title().to_string();
-            if title.is_empty() {
-                pane.session.kind.label()
-            } else {
-                title
-            }
-        });
+        let shell = self
+            .tabs
+            .get(self.active)
+            .and_then(Tab::focused_pane)
+            .map(|pane| {
+                let title = pane.session.terminal.locked().title().to_string();
+                if title.is_empty() {
+                    pane.session.kind.label()
+                } else {
+                    title
+                }
+            });
         let title = match shell {
             Some(shell) if !shell.is_empty() => format!("{shell} — G-Terminal"),
             _ => "G-Terminal".to_string(),
@@ -716,11 +711,7 @@ pub(super) fn brand_menu_button(
     capture_menu: bool,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
-    let mark = ui.fonts_mut(|fonts| {
-        fonts.layout_no_wrap("G".to_owned(), egui::FontId::proportional(22.0), p.accent)
-    });
-    let size = egui::vec2(mark.size().x + 30.0, 30.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(52.0, 30.0), egui::Sense::click());
     let response = response.on_hover_text("菜单");
     if ui.is_rect_visible(rect) {
         let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
@@ -728,16 +719,33 @@ pub(super) fn brand_menu_button(
             ui.painter()
                 .rect_filled(rect, 7, blend(p.panel, p.raised, 0.8));
         }
-        let ink = mark.rows.first().map_or(mark.size().y / 2.0, |row| {
-            row.visuals.mesh_bounds.center().y
-        });
-        let mark_pos = egui::pos2(rect.left() + 9.0, rect.center().y - ink);
+        let texture_id = egui::Id::new("brand-menu-texture");
+        let mark = ui
+            .ctx()
+            .data(|data| data.get_temp::<egui::TextureHandle>(texture_id))
+            .unwrap_or_else(|| {
+                let image =
+                    egui::ColorImage::from_rgba_unmultiplied([64, 64], &crate::appicon::pixels(64));
+                let mark =
+                    ui.ctx()
+                        .load_texture("application-mark", image, egui::TextureOptions::LINEAR);
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(texture_id, mark.clone()));
+                mark
+            });
         let chevron = Rect::from_center_size(
             egui::pos2(rect.right() - 10.0, rect.center().y + 1.0),
             egui::Vec2::splat(10.0),
         );
-        let width = mark.size().x;
-        ui.painter().galley(mark_pos, mark, p.accent);
+        ui.painter().image(
+            mark.id(),
+            Rect::from_center_size(
+                egui::pos2(rect.left() + 20.0, rect.center().y),
+                egui::Vec2::splat(24.0),
+            ),
+            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
         icons::draw(
             ui.painter(),
             chevron,
@@ -745,7 +753,6 @@ pub(super) fn brand_menu_button(
             if response.hovered() { p.text } else { p.muted },
             1.5,
         );
-        let _ = width;
     }
     let popup = egui::Popup::menu(&response);
     let popup = if capture_menu {

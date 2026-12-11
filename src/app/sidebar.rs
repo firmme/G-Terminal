@@ -143,7 +143,7 @@ pub(super) fn drag_preview(ctx: &egui::Context, p: Palette) {
 }
 
 /// A collapsible sidebar section: chevron, icon, title and a count badge, all
-/// one click target. `tag` tints the icon with the group's colour. Returns the
+/// one click target. `tag` colours the group icon. Returns the
 /// header and, while open, the body.
 #[allow(clippy::too_many_arguments)]
 fn section<R>(
@@ -186,13 +186,9 @@ fn section<R>(
             p.muted,
             1.4,
         );
-        icons::draw(
-            painter,
-            Rect::from_center_size(egui::pos2(rect.left() + 26.0, y), egui::Vec2::splat(15.0)),
-            icon,
-            tag.unwrap_or(p.muted),
-            1.3,
-        );
+        let icon_rect =
+            Rect::from_center_size(egui::pos2(rect.left() + 26.0, y), egui::Vec2::splat(15.0));
+        icons::draw(painter, icon_rect, icon, tag.unwrap_or(p.muted), 1.3);
         let mut right = rect.right() - 4.0;
         if let Some(count) = count {
             let galley = painter.layout_no_wrap(
@@ -538,43 +534,14 @@ impl App {
                     false,
                     p,
                     |ui| {
-                        let candidates: Vec<_> = self
-                            .recent_profiles
-                            .iter()
-                            .cloned()
-                            .chain(
-                                self.settings
-                                    .profiles
-                                    .iter()
-                                    .chain(self.settings.ssh_config_profiles.iter())
-                                    .cloned()
-                                    .map(SessionKind::Ssh)
-                                    .chain(
-                                        self.settings
-                                            .serial_profiles
-                                            .iter()
-                                            .cloned()
-                                            .map(SessionKind::Serial),
-                                    ),
-                            )
-                            .chain(
-                                self.settings
-                                    .recent_connections
-                                    .iter()
-                                    .filter_map(|key| quick_connect::from_recent_key(key)),
-                            )
-                            .collect();
                         for key in self.settings.recent_connections.iter().take(5) {
-                            if let Some(kind) = candidates
-                                .iter()
-                                .find(|kind| recent_connection_key(kind).as_ref() == Some(key))
-                            {
+                            if let Some(kind) = self.recent_connection(key) {
                                 let row = connection_row(
                                     ui,
-                                    kind,
+                                    &kind,
                                     egui::Id::new(("navigation-recent", key)),
                                     &mut self.navigation_selection,
-                                    connection_color(kind, &self.settings.group_colors),
+                                    connection_color(&kind, &self.settings.group_colors),
                                     p,
                                 );
                                 drag_source(&row, kind.clone(), None);
@@ -732,7 +699,7 @@ impl App {
                                 &SessionKind::Ssh(profile.clone()),
                                 egui::Id::new(("navigation-ssh", index)),
                                 &mut self.navigation_selection,
-                                parse_tag_color(&profile.color),
+                                parse_tag_color(&profile.color).or(group_tag),
                                 p,
                             );
                             drag_source(
@@ -785,7 +752,7 @@ impl App {
                                 &SessionKind::Serial(profile.clone()),
                                 egui::Id::new(("navigation-serial", index)),
                                 &mut self.navigation_selection,
-                                parse_tag_color(&profile.color),
+                                parse_tag_color(&profile.color).or(group_tag),
                                 p,
                             );
                             drag_source(

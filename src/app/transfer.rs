@@ -56,7 +56,8 @@ impl App {
         let Some(connection) = self
             .tabs
             .get(self.active)
-            .and_then(|t| t.panes[t.focused].session.remote.clone())
+            .and_then(Tab::focused_pane)
+            .and_then(|pane| pane.session.remote.clone())
         else {
             self.error = Some("请先连接内置 SSH 会话".into());
             return false;
@@ -142,8 +143,8 @@ impl App {
     /// A terminal-initiated `rz`/`sz` shows up as a flag on the terminal;
     /// the picker it opens is the confirmation.
     pub(super) fn poll_zmodem_offer(&mut self, ctx: &egui::Context) {
-        if let Some(t) = self.tabs.get(self.active)
-            && let Some(c) = t.panes[t.focused].session.remote.clone()
+        if let Some(pane) = self.tabs.get(self.active).and_then(Tab::focused_pane)
+            && let Some(c) = pane.session.remote.clone()
         {
             // The ZMODEM frame type decides the direction, so the old screen-text
             // guess ("waiting to receive") is gone — and with it the reason `rz`

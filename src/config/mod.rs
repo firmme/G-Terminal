@@ -92,4 +92,14 @@ pub fn expand_home(path: &str) -> PathBuf {
     }
 }
 
+/// Resolve a key file with native Windows separators, including pasted paths.
+pub fn identity_path(value: &str) -> PathBuf {
+    let path = expand_home(value);
+    #[cfg(windows)]
+    let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"))
+        .components()
+        .collect();
+    path
+}
+
 pub use ssh::{load_ssh_config, parse_ssh_config, ssh_config_path};

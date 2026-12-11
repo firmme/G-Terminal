@@ -70,7 +70,7 @@ impl SessionKind {
                 ]);
                 if !profile.identity.trim().is_empty() {
                     c.arg("-i");
-                    c.arg(&profile.identity);
+                    c.arg(crate::config::identity_path(&profile.identity));
                 }
                 // Arguments are passed directly to OpenSSH, never interpolated into a shell.
                 c.arg("--");
