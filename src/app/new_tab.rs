@@ -208,14 +208,15 @@ fn launcher_tile(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
     });
     if ui.is_rect_visible(rect) {
-        let (icon, tint) = match kind {
-            SessionKind::Local(shell) => match shell.as_str() {
-                "powershell" | "pwsh" => (Icon::Terminal, p.directory),
-                "cmd" => (Icon::Terminal, p.text),
-                "wsl" => (Icon::Terminal, p.warn),
-                _ => (Icon::Terminal, p.executable),
+        let icon = sidebar::kind_icon(kind);
+        let tint = match (icon, kind) {
+            (Icon::Shell(_, color), _) => color,
+            (_, SessionKind::Local(shell)) => match shell.as_str() {
+                "cmd" => p.text,
+                "wsl" => p.warn,
+                _ => p.executable,
             },
-            _ => (sidebar::kind_icon(kind), p.symlink),
+            _ => p.symlink,
         };
         let hovered = response.hovered() || response.has_focus();
         let fill = if hovered {
@@ -244,8 +245,13 @@ fn launcher_tile(
             egui::pos2(rect.center().x, rect.top() + 32.0),
             egui::Vec2::splat(38.0),
         );
-        painter.rect_filled(badge, 10, blend(fill, tint, 0.15));
-        icons::draw(&painter, badge.shrink(8.0), icon, tag.unwrap_or(tint), 1.5);
+        let glyph = if matches!(icon, Icon::Shell(..)) {
+            badge.shrink(2.0)
+        } else {
+            painter.rect_filled(badge, 10, blend(fill, tint, 0.15));
+            badge.shrink(8.0)
+        };
+        icons::draw(&painter, glyph, icon, tag.unwrap_or(tint), 1.5);
         let mut caption = egui::text::LayoutJob::simple(
             label.clone(),
             egui::FontId::proportional(13.0),

@@ -222,22 +222,41 @@ impl App {
         ui.add_space(10.0);
         mark(ui, 2);
         crate::dialog::group_title(ui, SECTIONS[2].1, p);
-        crate::dialog::setting_row(ui, Icon::Terminal, "默认 Shell", None, p, |ui| {
-            egui::ComboBox::from_id_salt("default-shell")
-                .width(130.0)
-                .selected_text(shell_label(&self.settings.default_shell))
-                .show_ui(ui, |ui| {
-                    for shell in local_shells() {
-                        changed |= ui
-                            .selectable_value(
-                                &mut self.settings.default_shell,
-                                shell.value.clone(),
-                                &shell.label,
-                            )
-                            .changed();
-                    }
-                });
-        });
+        crate::dialog::setting_row(
+            ui,
+            sidebar::shell_icon(&self.settings.default_shell),
+            "默认 Shell",
+            None,
+            p,
+            |ui| {
+                let current = &mut self.settings.default_shell;
+                #[cfg(target_os = "macos")]
+                let system = format!("系统默认 · {}", shell_label("shell"));
+                let selected = shell_label(current);
+                #[cfg(target_os = "macos")]
+                let selected = if matches!(current.trim(), "" | "shell") {
+                    system.clone()
+                } else {
+                    selected
+                };
+                egui::ComboBox::from_id_salt("default-shell")
+                    .width(130.0)
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            changed |= ui
+                                .selectable_value(current, "shell".into(), system)
+                                .changed();
+                        }
+                        for shell in local_shells() {
+                            changed |= ui
+                                .selectable_value(current, shell.value.clone(), &shell.label)
+                                .changed();
+                        }
+                    });
+            },
+        );
         crate::dialog::setting_row(
             ui,
             Icon::Serial,

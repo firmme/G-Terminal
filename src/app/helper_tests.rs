@@ -63,3 +63,20 @@ fn tag_colors_parse_and_prefer_the_connection() {
         None
     );
 }
+
+#[test]
+fn local_shells_have_distinct_marks() {
+    let mut seen = Vec::new();
+    for name in [
+        "zsh", "bash", "csh", "dash", "ksh", "sh", "tcsh", "fish", "pwsh",
+    ] {
+        let icon = sidebar::kind_icon(&SessionKind::Local(format!("/bin/{name}")));
+        assert_ne!(icon, icons::Icon::Terminal);
+        assert!(!seen.contains(&icon), "{name}");
+        seen.push(icon);
+    }
+    assert_eq!(
+        sidebar::shell_icon("/custom/unknown"),
+        icons::Icon::Terminal
+    );
+}

@@ -223,11 +223,26 @@ fn section<R>(
     (response, body)
 }
 
-/// The glyph for a connection: a prompt for local shells, a server for SSH and
-/// a plug for serial ports.
+pub(super) fn shell_icon(value: &str) -> icons::Icon {
+    use egui::Color32;
+    let (mark, tint) = match shell_label(value).as_str() {
+        "zsh" => ('Z', Color32::from_rgb(112, 81, 200)),
+        "bash" => ('B', Color32::from_rgb(26, 130, 91)),
+        "csh" => ('C', Color32::from_rgb(46, 106, 178)),
+        "dash" => ('D', Color32::from_rgb(177, 88, 28)),
+        "ksh" => ('K', Color32::from_rgb(167, 62, 115)),
+        "sh" => ('S', Color32::from_rgb(83, 101, 124)),
+        "tcsh" => ('T', Color32::from_rgb(12, 125, 141)),
+        "fish" => ('F', Color32::from_rgb(187, 69, 56)),
+        "pwsh" | "PowerShell" | "PowerShell 7" => ('>', Color32::from_rgb(36, 99, 192)),
+        _ => return icons::Icon::Terminal,
+    };
+    icons::Icon::Shell(mark, tint)
+}
+
 pub(super) fn kind_icon(kind: &SessionKind) -> icons::Icon {
     match kind {
-        SessionKind::Local(_) => icons::Icon::Terminal,
+        SessionKind::Local(value) => shell_icon(value),
         SessionKind::Serial(_) => icons::Icon::Serial,
         SessionKind::Ssh(_) | SessionKind::Sftp(_) => icons::Icon::Host,
     }
@@ -498,7 +513,7 @@ impl App {
                         // The executable path matters on Unix, where
                         // several shells can share a name.
                         row.on_hover_text(if shell.value.contains('/') {
-                            format!("双击打开 · 拖到控制台新建会话 · {}", shell.value)
+                            format!("{} · 双击打开", shell.value)
                         } else {
                             "双击打开 · 拖到控制台新建会话".to_string()
                         });

@@ -12,6 +12,7 @@ use crate::theme::Palette;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
     Terminal,
+    Shell(char, Color32),
     /// An SSH host: a server.
     Host,
     Connect,
@@ -305,6 +306,20 @@ pub fn draw(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32, wid
         stroke: Stroke::new(width, color),
     };
     match icon {
+        Icon::Shell(mark, tint) => {
+            painter.rect_filled(
+                Rect::from_center_size(rect.center(), Vec2::splat(extent)),
+                5.0 * unit,
+                tint,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                mark,
+                egui::FontId::monospace(extent * 0.84),
+                Color32::WHITE,
+            );
+        }
         Icon::Terminal => {
             pen.rect(2.5, 4.0, 21.5, 20.0, 2.5);
             pen.line(&[(6.5, 9.0), (10.0, 12.0), (6.5, 15.0)]);

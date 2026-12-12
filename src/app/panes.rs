@@ -26,8 +26,6 @@ impl App {
                     .resizable(false)
                     .default_width(360.0)
                     .show(ctx, |ui| {
-                        ui.label(hint("新窗格已打开相同会话，可换成：", p));
-                        ui.add_space(2.0);
                         let mut kinds: Vec<SessionKind> = local_shells()
                             .iter()
                             .map(|shell| SessionKind::Local(shell.value.clone()))

@@ -30,7 +30,10 @@ fn resize_after_the_session_ends_is_silent_and_settles() {
 fn shell_labels_are_readable_for_keys_and_paths() {
     assert_eq!(shell_label("powershell"), "PowerShell");
     assert_eq!(shell_label("cmd"), "Command Prompt");
-    assert_eq!(shell_label(""), "Shell");
+    assert_eq!(shell_label(""), shell_label("shell"));
+    #[cfg(target_os = "macos")]
+    assert_eq!(shell_label("shell"), local_shells()[0].label);
+    #[cfg(not(target_os = "macos"))]
     assert_eq!(shell_label("shell"), "Shell");
     assert_eq!(shell_label("/bin/zsh"), "zsh");
     assert_eq!(shell_label("/opt/homebrew/bin/fish"), "fish");
@@ -53,6 +56,9 @@ fn a_chosen_shell_path_is_the_program_that_starts() {
 #[test]
 #[cfg(not(windows))]
 fn the_legacy_shell_value_follows_the_environment() {
+    #[cfg(target_os = "macos")]
+    let expected = std::ffi::OsString::from(&local_shells()[0].value);
+    #[cfg(not(target_os = "macos"))]
     let expected =
         std::ffi::OsString::from(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()));
     for value in ["shell", ""] {

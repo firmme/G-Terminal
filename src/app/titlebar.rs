@@ -415,15 +415,17 @@ impl App {
                                                                 icons::draw(ui.painter(), dot.shrink(1.0), icons::Icon::Reconnect, p.accent, 1.4);
                                                             } else {
                                                                 // What the tab is, with how it is doing as a badge.
+                                                                let icon = kind.map_or(icons::Icon::Plus, sidebar::kind_icon);
                                                                 icons::draw(
                                                                     ui.painter(),
                                                                     dot.shrink(1.0),
-                                                                    kind.map_or(icons::Icon::Plus, sidebar::kind_icon),
+                                                                    icon,
                                                                     if active { p.text } else { p.muted },
                                                                     1.3,
                                                                 );
                                                                 if let Some(link) = link {
-                                                                    let badge = dot.right_bottom() - egui::vec2(2.5, 2.5);
+                                                                    let inset = if matches!(icon, icons::Icon::Shell(..)) { 0.5 } else { 2.5 };
+                                                                    let badge = dot.right_bottom() - egui::Vec2::splat(inset);
                                                                     ui.painter().circle_filled(badge, 4.0, fill);
                                                                     ui.painter().circle_filled(badge, 2.8, link_color(link, p));
                                                                 }

@@ -29,11 +29,10 @@ pub fn pixels(size: u32) -> Vec<u8> {
     for pixel in output.pixels_mut() {
         let a = u32::from(pixel[3]);
         for channel in &mut pixel.0[..3] {
-            *channel = if a == 0 {
-                0
-            } else {
-                ((u32::from(*channel) * 255 + a / 2) / a).min(255) as u8
-            };
+            *channel = (u32::from(*channel) * 255 + a / 2)
+                .checked_div(a)
+                .unwrap_or(0)
+                .min(255) as u8;
         }
     }
     output.into_raw()
@@ -51,10 +50,12 @@ mod tests {
             assert_eq!(&icon[..4], &[0, 0, 0, 0]);
             assert_eq!(&icon[icon.len() - 4..], &[0, 0, 0, 0]);
             assert!(
-                icon.chunks_exact(4)
+                icon.as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|p| p[3] > 240 && p[0] > 205 && p[1] > 215 && p[2] > 215)
             );
-            assert!(icon.chunks_exact(4).any(|p| p[3] > 240
+            assert!(icon.as_chunks::<4>().0.iter().any(|p| p[3] > 240
                 && i16::from(p[1]) - i16::from(p[0]) > 30
                 && i16::from(p[1]) - i16::from(p[2]) > 10));
         }

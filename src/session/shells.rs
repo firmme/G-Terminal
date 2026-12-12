@@ -42,7 +42,11 @@ impl SessionKind {
                         _ => bail!("未知 Shell: {shell}"),
                     }
                 }
-                #[cfg(not(windows))]
+                #[cfg(target_os = "macos")]
+                {
+                    mac_shell_command(shell)?
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
                 {
                     // `shell` is an executable path from `local_shells`. The
                     // legacy empty/`shell` value still means "follow $SHELL".
@@ -88,6 +92,83 @@ impl SessionKind {
     }
 }
 
+#[cfg(unix)]
+fn executable(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::path::Path::new(path);
+    path.is_absolute()
+        && path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(target_os = "macos")]
+fn mac_shell(value: &str) -> &str {
+    static LOGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    match value.trim() {
+        "" | "shell" => LOGIN.get_or_init(|| {
+            // Finder may omit SHELL. portable-pty also checks the account database.
+            let shell = CommandBuilder::new_default_prog().get_shell();
+            if executable(&shell) {
+                shell
+            } else {
+                "/bin/zsh".into()
+            }
+        }),
+        path => path,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mac_shell_command(value: &str) -> Result<CommandBuilder> {
+    let program = mac_shell(value);
+    if !executable(program) {
+        bail!("Shell 不存在或不可执行：{program}。请在设置中重新选择默认 Shell");
+    }
+    let mut cmd = CommandBuilder::new(program);
+    cmd.env("SHELL", program);
+    match std::path::Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+    {
+        "zsh" | "bash" | "sh" | "dash" | "ksh" | "csh" | "tcsh" | "fish" => cmd.arg("-l"),
+        "pwsh" => cmd.arg("-Login"),
+        _ => {}
+    }
+    let path = mac_path(cmd.get_env("PATH"), &["/opt/homebrew", "/usr/local"])?;
+    cmd.env("PATH", path);
+    Ok(cmd)
+}
+
+// GUI launches inherit a minimal PATH. Keep the user's ordering and let
+// each login profile override it without evaluating another shell's output.
+#[cfg(target_os = "macos")]
+fn mac_path(path: Option<&std::ffi::OsStr>, prefixes: &[&str]) -> Result<std::ffi::OsString> {
+    let mut dirs: Vec<_> = path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if dirs.is_empty() {
+        dirs.extend(std::env::split_paths(std::ffi::OsStr::new(
+            "/usr/bin:/bin:/usr/sbin:/sbin",
+        )));
+    }
+    for prefix in prefixes {
+        if !executable(&format!("{prefix}/bin/brew")) {
+            continue;
+        }
+        for name in ["bin", "sbin"] {
+            let dir = PathBuf::from(prefix).join(name);
+            if dir.is_dir() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+    }
+    Ok(std::env::join_paths(dirs)?)
+}
+
 /// A local shell the UI can offer: the value stored in the session and config,
 /// and the name shown for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +181,8 @@ pub struct LocalShell {
 /// (`powershell`, `cmd`, …); Unix values are executable paths, shown by their
 /// file name. An empty value or `shell` means "follow `$SHELL`".
 pub fn shell_label(value: &str) -> String {
+    #[cfg(target_os = "macos")]
+    let value = mac_shell(value);
     match value {
         "powershell" => "PowerShell".into(),
         "pwsh" => "PowerShell 7".into(),
@@ -148,22 +231,25 @@ pub(super) fn enumerate_local_shells() -> Vec<LocalShell> {
         if path.is_empty() || paths.iter().any(|existing| existing.as_str() == path) {
             return;
         }
-        if std::path::Path::new(path).is_file() {
+        #[cfg(unix)]
+        let available = executable(path);
+        #[cfg(not(unix))]
+        let available = std::path::Path::new(path).is_file();
+        if available {
             paths.push(path.to_string());
         }
     }
 
     let mut paths = Vec::new();
+    #[cfg(target_os = "macos")]
+    push(&mut paths, mac_shell("shell"));
+    #[cfg(not(target_os = "macos"))]
     if let Ok(shell) = std::env::var("SHELL") {
         push(&mut paths, &shell);
     }
     if let Ok(contents) = std::fs::read_to_string("/etc/shells") {
         for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            push(&mut paths, line);
+            push(&mut paths, line.split('#').next().unwrap_or_default());
         }
     }
     for candidate in [
@@ -195,4 +281,47 @@ pub(super) fn enumerate_local_shells() -> Vec<LocalShell> {
         shells.push(LocalShell { value: path, label });
     }
     shells
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn macos_shells_start_as_login_shells() {
+        for name in ["zsh", "bash", "sh", "dash", "csh", "tcsh", "ksh"] {
+            let path = format!("/bin/{name}");
+            if !executable(&path) {
+                continue;
+            }
+            let cmd = SessionKind::Local(path.clone()).command().unwrap();
+            assert_eq!(cmd.get_argv(), &[OsStr::new(&path), OsStr::new("-l")]);
+            assert_eq!(cmd.get_env("SHELL"), Some(OsStr::new(&path)));
+        }
+        for path in ["./zsh", "/bin", "/bin/missing-shell", "/bin/zsh -c echo"] {
+            assert!(mac_shell_command(path).is_err());
+        }
+    }
+
+    #[test]
+    fn brew_path_requires_an_executable_and_preserves_search_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = temp.path().to_str().unwrap();
+        let bin = temp.path().join("bin");
+        let sbin = temp.path().join("sbin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&sbin).unwrap();
+        let brew = bin.join("brew");
+        std::fs::write(&brew, b"").unwrap();
+        let base = mac_path(None, &[prefix]).unwrap();
+        assert_eq!(base, "/usr/bin:/bin:/usr/sbin:/sbin");
+        std::fs::remove_file(&brew).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &brew).unwrap();
+        let path = mac_path(Some(&base), &[prefix]).unwrap();
+        let mut expected: Vec<_> = std::env::split_paths(&base).collect();
+        expected.extend([bin, sbin]);
+        assert_eq!(std::env::split_paths(&path).collect::<Vec<_>>(), expected);
+        assert_eq!(mac_path(Some(&path), &[prefix]).unwrap(), path);
+    }
 }
