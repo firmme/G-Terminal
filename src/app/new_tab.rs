@@ -194,6 +194,35 @@ fn launcher_choice(
     }
 }
 
+fn launcher_tile_colors(
+    p: Palette,
+    tint: egui::Color32,
+    selected: bool,
+    hovered: bool,
+) -> (egui::Color32, egui::Color32) {
+    match (selected, hovered) {
+        (true, true) => (p.raised, blend(p.line, p.muted, 0.35)),
+        (true, false) => (blend(p.panel, p.raised, 0.65), p.line),
+        (false, true) => (p.raised, blend(p.line, tint, 0.48)),
+        (false, false) => (p.panel, p.line),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_selection_uses_fill_without_an_accent_outline() {
+    for light in [false, true] {
+        let p = Palette::new(light);
+        let (idle, _) = launcher_tile_colors(p, p.executable, false, false);
+        let (selected, edge) = launcher_tile_colors(p, p.executable, true, false);
+        let (hovered, hover_edge) = launcher_tile_colors(p, p.executable, true, true);
+        assert_ne!(selected, idle);
+        assert_ne!(selected, hovered);
+        assert_eq!(edge, p.line);
+        assert_ne!(hover_edge, p.accent);
+    }
+}
+
 fn launcher_tile(
     ui: &mut egui::Ui,
     kind: &SessionKind,
@@ -219,20 +248,7 @@ fn launcher_tile(
             _ => p.symlink,
         };
         let hovered = response.hovered() || response.has_focus();
-        let fill = if hovered {
-            p.raised
-        } else if selected {
-            blend(p.raised, p.accent, 0.08)
-        } else {
-            p.panel
-        };
-        let edge = if selected {
-            p.accent
-        } else if hovered {
-            blend(p.line, tint, 0.48)
-        } else {
-            p.line
-        };
+        let (fill, edge) = launcher_tile_colors(p, tint, selected, hovered);
         let painter = ui.painter_at(rect);
         painter.rect(
             rect,

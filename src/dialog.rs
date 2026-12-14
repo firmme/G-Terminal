@@ -475,6 +475,7 @@ pub(crate) fn ssh_auth_field(
     use g_terminal::LockExt;
     use std::sync::{Arc, Mutex};
     type Keys = Arc<Mutex<Option<Result<Vec<(String, String)>, String>>>>;
+    let cache_id = ui.make_persistent_id((salt, "keys"));
     ui.vertical(|ui| {
         egui::ComboBox::from_id_salt((salt, "mode"))
             .width(width.min(300.0))
@@ -491,49 +492,68 @@ pub(crate) fn ssh_auth_field(
             private_key_field(ui, &mut profile.identity, width, p);
             return;
         }
-        let cache_id = ui.make_persistent_id((salt, "keys"));
         let current = if profile.agent_fingerprint.is_empty() {
-            "仅有一把密钥时自动选择"
+            "仅有一把密钥时自动选择".to_owned()
         } else {
-            &profile.agent_fingerprint
+            profile.agent_fingerprint.clone()
         };
         let mut refresh = false;
-        egui::ComboBox::from_id_salt((salt, "key"))
-            .width(width.min(380.0))
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                let cache = ui.ctx().data(|d| d.get_temp::<Keys>(cache_id));
-                if let Some(cache) = cache {
-                    match &*cache.locked() {
-                        Some(Ok(keys)) => {
-                            ui.selectable_value(
-                                &mut profile.agent_fingerprint,
-                                String::new(),
-                                "仅有一把密钥时自动选择",
-                            );
-                            if keys.is_empty() {
-                                ui.label("Agent 未加载密钥");
+        let key_width = width.clamp(1.0, 380.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(key_width, 0.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ComboBox::from_id_salt((salt, "key"))
+                    .width(key_width)
+                    .height(248.0)
+                    .wrap_mode(egui::TextWrapMode::Truncate)
+                    .selected_text(current.clone())
+                    .show_ui(ui, |ui| {
+                        let cache = ui.ctx().data(|d| d.get_temp::<Keys>(cache_id));
+                        if let Some(cache) = cache {
+                            match &*cache.locked() {
+                                Some(Ok(keys)) => {
+                                    ui.selectable_value(
+                                        &mut profile.agent_fingerprint,
+                                        String::new(),
+                                        "仅有一把密钥时自动选择",
+                                    );
+                                    if keys.is_empty() {
+                                        ui.label("Agent 未加载密钥");
+                                    }
+                                    for (fingerprint, label) in keys {
+                                        if ui
+                                            .add(
+                                                egui::Button::selectable(
+                                                    &profile.agent_fingerprint == fingerprint,
+                                                    label.as_str(),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(label)
+                                            .clicked()
+                                        {
+                                            profile.agent_fingerprint.clone_from(fingerprint);
+                                        }
+                                    }
+                                }
+                                Some(Err(error)) => {
+                                    ui.add(egui::Label::new(error).truncate())
+                                        .on_hover_text(error);
+                                }
+                                None => {
+                                    ui.spinner();
+                                }
                             }
-                            for (fingerprint, label) in keys {
-                                ui.selectable_value(
-                                    &mut profile.agent_fingerprint,
-                                    fingerprint.clone(),
-                                    label,
-                                );
-                            }
+                        } else {
+                            refresh = true;
                         }
-                        Some(Err(error)) => {
-                            ui.label(error);
-                        }
-                        None => {
-                            ui.spinner();
-                        }
-                    }
-                } else {
-                    refresh = true;
-                }
-                refresh |= ui.button("刷新 Agent 密钥").clicked();
-            });
+                        refresh |= ui.button("刷新 Agent 密钥").clicked();
+                    })
+                    .response
+                    .on_hover_text(current);
+            },
+        );
         if refresh {
             let cache: Keys = Arc::new(Mutex::new(None));
             let ctx = ui.ctx().clone();
@@ -806,6 +826,119 @@ mod tests {
             pressed,
             button: egui::PointerButton::Primary,
             modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn ssh_agent_key_picker_stays_compact_and_scrolls_at_fractional_dpi() {
+        use std::sync::{Arc, Mutex};
+        for scale in [1.25, 1.50] {
+            let ctx = egui::Context::default();
+            let mut profile = g_terminal::config::RemoteProfile::new_agent_connection();
+            let fingerprints: Vec<_> = (0..18)
+                .map(|i| format!("SHA256:agent-fixture-{i:02}-{}", "X".repeat(43)))
+                .collect();
+            profile.agent_fingerprint.clone_from(&fingerprints[0]);
+            let keys: Arc<Mutex<Option<Result<Vec<(String, String)>, String>>>> =
+                Arc::new(Mutex::new(Some(Ok(fingerprints
+                    .iter()
+                    .enumerate()
+                    .map(|(i, fp)| {
+                        (
+                            fp.clone(),
+                            format!("fixture-{i:02} · {} · {fp}", "W".repeat(120)),
+                        )
+                    })
+                    .collect()))));
+            let screen_size = egui::vec2(1280.0, 900.0) / scale;
+            let mut render = |events| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen_size)),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut rect = egui::Rect::NOTHING;
+                let output = ctx.run(input, |ctx| {
+                    rect = Dialog::new("SSH profile", Icon::Host, Palette::new(false))
+                        .default_width(430.0)
+                        .show(ctx, |ui| {
+                            egui::Grid::new("fixture-form").show(ui, |ui| {
+                                ui.label("Authentication");
+                                let id = ui.make_persistent_id(("fixture-auth", "keys"));
+                                ui.ctx().data_mut(|d| d.insert_temp(id, keys.clone()));
+                                ssh_auth_field(
+                                    ui,
+                                    &mut profile,
+                                    250.0,
+                                    Palette::new(false),
+                                    "fixture-auth",
+                                );
+                                ui.end_row();
+                            });
+                        })
+                        .unwrap()
+                        .response
+                        .rect;
+                });
+                assert_eq!(output.pixels_per_point, scale);
+                (rect, output)
+            };
+            // The native pixels-per-point is provided by the same viewport
+            // input egui receives from the DX11 renderer's window.
+            let visible_text = |out: &egui::FullOutput, needle: &str| {
+                out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with(needle) => {
+                        let r = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        let clipped = r.intersect(shape.clip_rect);
+                        (clipped.height() >= r.height() * 0.65 && clipped.width() > 8.0)
+                            .then_some(clipped)
+                    }
+                    _ => None,
+                })
+            };
+            let (before, initial) = (0..4).map(|_| render(vec![])).last().unwrap();
+            assert!(
+                before.width() < 470.0,
+                "key fingerprint grew the form: {before:?}"
+            );
+            let trigger = visible_text(&initial, "SHA256:agent-fixture-00")
+                .expect("selected fingerprint is shown")
+                .center();
+            render(vec![
+                egui::Event::PointerMoved(trigger),
+                pointer(trigger, true),
+            ]);
+            render(vec![pointer(trigger, false)]);
+            let (open, popup) = (0..4).map(|_| render(vec![])).last().unwrap();
+            assert!((before.width() - open.width()).abs() <= 1.0);
+            let first = visible_text(&popup, "fixture-00").expect("first key shown");
+            assert!(
+                visible_text(&popup, "fixture-03").is_some(),
+                "show at least four keys without scrolling at {scale}"
+            );
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -1900.0),
+                modifiers: egui::Modifiers::NONE,
+            };
+            for _ in 0..4 {
+                render(vec![
+                    egui::Event::PointerMoved(first.center()),
+                    wheel.clone(),
+                ]);
+            }
+            let (_, scrolled) = (0..8).map(|_| render(vec![])).last().unwrap();
+            let last =
+                visible_text(&scrolled, "fixture-17").expect("last key is reachable by scrolling");
+            let point = last.center();
+            render(vec![egui::Event::PointerMoved(point), pointer(point, true)]);
+            render(vec![pointer(point, false)]);
+            assert_eq!(profile.agent_fingerprint, fingerprints[17]);
         }
     }
 
