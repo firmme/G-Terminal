@@ -463,6 +463,111 @@ pub(crate) fn icon_field(
         .on_hover_text(placeholder)
 }
 
+/// Profile authentication selector. While in Agent mode the private-key path
+/// is neither displayed nor inspected, and selection only requests public keys.
+pub(crate) fn ssh_auth_field(
+    ui: &mut egui::Ui,
+    profile: &mut g_terminal::config::RemoteProfile,
+    width: f32,
+    p: Palette,
+    salt: &'static str,
+) {
+    use g_terminal::LockExt;
+    use std::sync::{Arc, Mutex};
+    type Keys = Arc<Mutex<Option<Result<Vec<(String, String)>, String>>>>;
+    ui.vertical(|ui| {
+        egui::ComboBox::from_id_salt((salt, "mode"))
+            .width(width.min(300.0))
+            .selected_text(if profile.agent {
+                "本机 SSH Agent"
+            } else {
+                "私钥文件 / 密码"
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut profile.agent, true, "本机 SSH Agent");
+                ui.selectable_value(&mut profile.agent, false, "私钥文件 / 密码");
+            });
+        if !profile.agent {
+            private_key_field(ui, &mut profile.identity, width, p);
+            return;
+        }
+        let cache_id = ui.make_persistent_id((salt, "keys"));
+        let current = if profile.agent_fingerprint.is_empty() {
+            "仅有一把密钥时自动选择"
+        } else {
+            &profile.agent_fingerprint
+        };
+        let mut refresh = false;
+        egui::ComboBox::from_id_salt((salt, "key"))
+            .width(width.min(380.0))
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                let cache = ui.ctx().data(|d| d.get_temp::<Keys>(cache_id));
+                if let Some(cache) = cache {
+                    match &*cache.locked() {
+                        Some(Ok(keys)) => {
+                            ui.selectable_value(
+                                &mut profile.agent_fingerprint,
+                                String::new(),
+                                "仅有一把密钥时自动选择",
+                            );
+                            if keys.is_empty() {
+                                ui.label("Agent 未加载密钥");
+                            }
+                            for (fingerprint, label) in keys {
+                                ui.selectable_value(
+                                    &mut profile.agent_fingerprint,
+                                    fingerprint.clone(),
+                                    label,
+                                );
+                            }
+                        }
+                        Some(Err(error)) => {
+                            ui.label(error);
+                        }
+                        None => {
+                            ui.spinner();
+                        }
+                    }
+                } else {
+                    refresh = true;
+                }
+                refresh |= ui.button("刷新 Agent 密钥").clicked();
+            });
+        if refresh {
+            let cache: Keys = Arc::new(Mutex::new(None));
+            let ctx = ui.ctx().clone();
+            ctx.data_mut(|d| d.insert_temp(cache_id, cache.clone()));
+            g_terminal::remote::runtime().spawn(async move {
+                let result = g_terminal::remote::agent::list_keys()
+                    .await
+                    .map(|keys| {
+                        keys.into_iter()
+                            .map(|key| {
+                                let fp = g_terminal::remote::agent::fingerprint(&key);
+                                let comment: String = key
+                                    .comment()
+                                    .chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(60)
+                                    .collect();
+                                let label = if comment.trim().is_empty() {
+                                    fp.clone()
+                                } else {
+                                    format!("{comment} · {fp}")
+                                };
+                                (fp, label)
+                            })
+                            .collect()
+                    })
+                    .map_err(|e| format!("{e:#}"));
+                *cache.locked() = Some(result);
+                ctx.request_repaint();
+            });
+        }
+    });
+}
+
 /// Shared by the saved-profile editor and the reconnect credentials form.
 /// Cache validation while typing, and recheck on opening, blur and file selection.
 pub(crate) fn private_key_field(ui: &mut egui::Ui, value: &mut String, width: f32, p: Palette) {

@@ -69,12 +69,17 @@ fn legacy_id(kind: &str, value: &impl Serialize) -> String {
 fn strip_identity(profile: &mut RemoteProfile) {
     profile.identity.clear();
     profile.synced_identity.clear();
+    profile.agent_fingerprint.clear();
     if let Some(jump) = &mut profile.jump {
         strip_identity(jump);
     }
 }
 
 fn restore_identity(profile: &mut RemoteProfile, old: &RemoteProfile) {
+    // Each machine may use a different local agent identity for a shared host.
+    if profile.agent && old.agent {
+        profile.agent_fingerprint.clone_from(&old.agent_fingerprint);
+    }
     // Device-specific overrides stay local; portable paths follow cloud edits.
     if !old.identity.is_empty() && portable_identity(&old.identity).is_none() {
         profile.synced_identity = profile.identity.clone();
@@ -86,6 +91,12 @@ fn restore_identity(profile: &mut RemoteProfile, old: &RemoteProfile) {
 }
 
 fn portable_identities(profile: &mut RemoteProfile) {
+    profile.agent_fingerprint.clear();
+    if profile.agent {
+        // A compatibility path for another mode has no role in an Agent profile.
+        profile.identity.clear();
+        profile.synced_identity.clear();
+    }
     profile.identity = portable_identity(&profile.identity)
         .or_else(|| {
             if profile.identity.is_empty() {
@@ -101,8 +112,14 @@ fn portable_identities(profile: &mut RemoteProfile) {
     }
 }
 
+fn uses_agent(profile: &RemoteProfile) -> bool {
+    profile.agent || profile.jump.as_deref().is_some_and(uses_agent)
+}
+
 fn valid_identities(profile: &RemoteProfile) -> bool {
     profile.synced_identity.is_empty()
+        && profile.agent_fingerprint.is_empty()
+        && (!profile.agent || profile.identity.is_empty())
         && (profile.identity.is_empty()
             || portable_identity(&profile.identity).as_deref() == Some(profile.identity.as_str())
                 && profile.identity.starts_with(crate::config::HOME_TOKEN))
@@ -116,6 +133,11 @@ impl Catalog {
     pub fn from_settings(settings: &Settings) -> Self {
         let mut result = Self::default();
         for profile in &settings.profiles {
+            if uses_agent(profile) {
+                // Older clients reject v2 rather than silently treating Agent-only
+                // profiles as legacy private-key file profiles.
+                result.version = 2;
+            }
             let mut profile = profile.clone();
             portable_identities(&mut profile);
             result.ssh.insert(
@@ -148,7 +170,7 @@ impl Catalog {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.version != 1 {
+        if !matches!(self.version, 1 | 2) {
             bail!("云端同步格式版本不受支持，请升级 G-Terminal");
         }
         if self.ssh.len() + self.serial.len() + self.groups.len() > 10_000 {
@@ -160,6 +182,7 @@ impl Catalog {
                 || id.len() > 128
                 || &profile.sync_id != id
                 || !valid_identities(&profile)
+                || self.version == 1 && uses_agent(&profile)
             {
                 bail!("云端 SSH 连接格式不正确");
             }
@@ -218,10 +241,17 @@ impl Catalog {
     /// Absence relative to the last common base represents a deletion. With no
     /// base (first link/account switch), all local and remote entries are additions.
     pub fn merge(base: &Self, local: &Self, cloud: &Self, preference: Preference) -> Result<Self> {
+        // Protocol version is a capability, not a user-editable merge conflict.
+        let version = base.version.max(local.version).max(cloud.version);
+        let as_current = |catalog: &Self| -> Result<Value> {
+            let mut value = serde_json::to_value(catalog)?;
+            value["version"] = version.into();
+            Ok(value)
+        };
         let value = merge_value(
-            Some(&serde_json::to_value(base)?),
-            Some(&serde_json::to_value(local)?),
-            Some(&serde_json::to_value(cloud)?),
+            Some(&as_current(base)?),
+            Some(&as_current(local)?),
+            Some(&as_current(cloud)?),
             preference,
             "连接列表",
         )?

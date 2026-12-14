@@ -35,6 +35,8 @@ $env:GTERMINAL_ONEDRIVE_CLIENT_ID = '你的应用程序-ID'
 
 用户目录外的私钥路径只保存在本机；已有的本机外部路径优先保留，不会覆盖云端的用户目录相对路径。密码、私钥文件、串口设备名、SSH config 只读导入项、窗口布局、终端历史不上传。串口端口默认为 `auto`。含占位符路径的云端列表需要各设备使用支持该功能的版本，旧版本会拒绝读取。
 
+Agent 连接同步认证模式，但不上传密钥、所选指纹或 Agent 地址；新设备应在本机选择对应密钥。含 Agent 连接的云端列表使用新版格式，旧客户端无法读取该列表，请先升级。
+
 登录 refresh token 保存到系统凭据库（Windows Credential Manager / macOS Keychain / Linux Secret Service），不写入 settings.json。系统凭据库不可用时停止登录或同步，不降级明文保存。Linux 构建需要 libdbus 开发库，运行时需要 Secret Service。
 
 ## 同步与冲突

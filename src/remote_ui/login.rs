@@ -53,7 +53,7 @@ impl Login {
         // done in `new`.
         if self.auto {
             self.auto = false;
-            self.quiet = self.credentials.password.is_empty();
+            self.quiet = !self.profile.agent && self.credentials.password.is_empty();
             self.job = Some(remote::connect(
                 self.profile.clone(),
                 std::mem::take(&mut self.credentials),
@@ -185,46 +185,60 @@ impl Login {
                     p,
                 );
                 editing::focus_once(ui, &username, &mut self.focus_username);
-                crate::dialog::icon_field(
+                crate::dialog::ssh_auth_field(
                     ui,
-                    crate::icons::Icon::Lock,
-                    "密码",
-                    &mut self.credentials.password,
-                    true,
-                    p,
-                );
-                crate::dialog::private_key_field(
-                    ui,
-                    &mut self.profile.identity,
+                    &mut self.profile,
                     ui.available_width(),
                     p,
+                    "login-auth",
                 );
-                crate::dialog::icon_field(
-                    ui,
-                    crate::icons::Icon::Lock,
-                    "私钥口令（可选）",
-                    &mut self.credentials.passphrase,
-                    true,
-                    p,
-                );
-                if let Some(jump) = &mut self.profile.jump {
-                    ui.label(hint("跳板机私钥", p));
-                    crate::dialog::private_key_field(
-                        ui,
-                        &mut jump.identity,
-                        ui.available_width(),
-                        p,
-                    );
+                if !self.profile.agent {
                     crate::dialog::icon_field(
                         ui,
-                        crate::icons::Icon::Host,
-                        "跳板机密码",
-                        &mut self.credentials.jump_password,
+                        crate::icons::Icon::Lock,
+                        "密码",
+                        &mut self.credentials.password,
                         true,
                         p,
                     );
+                } else {
+                    self.credentials.password.clear();
                 }
-                if self.quiet {
+                if !self.profile.agent || self.profile.jump.as_ref().is_some_and(|j| !j.agent) {
+                    crate::dialog::icon_field(
+                        ui,
+                        crate::icons::Icon::Lock,
+                        "私钥口令（可选）",
+                        &mut self.credentials.passphrase,
+                        true,
+                        p,
+                    );
+                } else {
+                    self.credentials.passphrase.clear();
+                }
+                if let Some(jump) = &mut self.profile.jump {
+                    ui.label(hint("跳板机认证方式", p));
+                    crate::dialog::ssh_auth_field(
+                        ui,
+                        jump,
+                        ui.available_width(),
+                        p,
+                        "login-jump-auth",
+                    );
+                    if !jump.agent {
+                        crate::dialog::icon_field(
+                            ui,
+                            crate::icons::Icon::Host,
+                            "跳板机密码",
+                            &mut self.credentials.jump_password,
+                            true,
+                            p,
+                        );
+                    } else {
+                        self.credentials.jump_password.clear();
+                    }
+                }
+                if self.quiet && !self.profile.agent {
                     // The passwordless attempt failing usually just means the
                     // server wants credentials, so say so — but the failure
                     // beneath it is still an error and still reads as one.

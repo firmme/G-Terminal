@@ -8,6 +8,8 @@ pub struct Settings {
     /// Device-local switch. Credentials are kept in the OS credential store.
     pub onedrive_enabled: bool,
     pub onedrive_auto_sync: bool,
+    /// Device-local socket provider override; never included in OneDrive catalogs.
+    pub ssh_agent_1password: bool,
     pub font_size: f32,
     pub scrollback: usize,
     pub light_theme: bool,
@@ -55,6 +57,7 @@ impl Default for Settings {
         Self {
             onedrive_enabled: false,
             onedrive_auto_sync: true,
+            ssh_agent_1password: false,
             font_size: 15.0,
             scrollback: 10_000,
             light_theme: false,
@@ -108,6 +111,7 @@ impl Settings {
         read_fields!(
             onedrive_enabled,
             onedrive_auto_sync,
+            ssh_agent_1password,
             font_size,
             scrollback,
             light_theme,

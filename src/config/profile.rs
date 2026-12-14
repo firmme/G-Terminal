@@ -12,6 +12,12 @@ pub struct RemoteProfile {
     pub user: String,
     pub port: u16,
     pub identity: String,
+    /// Use only the local SSH agent. Existing profiles without this field keep legacy behavior.
+    #[serde(skip_serializing_if = "is_false")]
+    pub agent: bool,
+    /// SHA-256 fingerprint of the public key; no key material is stored.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub agent_fingerprint: String,
     /// Portable cloud path retained when this device uses an external-path override.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub synced_identity: String,
@@ -20,6 +26,10 @@ pub struct RemoteProfile {
     pub color: String,
     pub jump: Option<Box<RemoteProfile>>,
     pub forwards: Vec<Forward>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -38,6 +48,8 @@ impl Default for RemoteProfile {
             user: String::new(),
             port: 22,
             identity: String::new(),
+            agent: false,
+            agent_fingerprint: String::new(),
             synced_identity: String::new(),
             group: String::new(),
             color: String::new(),
@@ -48,6 +60,13 @@ impl Default for RemoteProfile {
 }
 
 impl RemoteProfile {
+    pub fn new_agent_connection() -> Self {
+        Self {
+            agent: true,
+            ..Self::default()
+        }
+    }
+
     pub fn login_user(&self) -> String {
         if self.user.is_empty() {
             std::env::var("USERNAME")
@@ -78,6 +97,19 @@ impl RemoteProfile {
         }
         if self.port == 0 {
             bail!("端口范围是 1–65535");
+        }
+        if !self.agent_fingerprint.is_empty()
+            && !self
+                .agent_fingerprint
+                .strip_prefix("SHA256:")
+                .is_some_and(|fingerprint| {
+                    fingerprint.len() == 43
+                        && fingerprint
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+                })
+        {
+            bail!("SSH Agent 公钥指纹格式错误");
         }
         if let Some(jump) = &self.jump {
             if jump.jump.is_some() {

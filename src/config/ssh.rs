@@ -127,6 +127,8 @@ impl SshConfigBlock {
                 port: self.port.unwrap_or(22),
                 identity: self.identity.clone().unwrap_or_default(),
                 synced_identity: String::new(),
+                agent: false,
+                agent_fingerprint: String::new(),
                 group: String::new(),
                 color: String::new(),
                 jump: self.jump.clone().map(Box::new),

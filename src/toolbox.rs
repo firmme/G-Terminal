@@ -9,9 +9,8 @@
 use crate::{editing, remote_ui::hint, theme::Palette};
 use eframe::egui::{self, RichText};
 use g_terminal::config::{RemoteProfile, identity_path};
-use russh::keys::{self, PrivateKey};
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
+use std::sync::mpsc;
 
 /// The two prompt presets, kept verbatim so what runs is what was asked for.
 /// The outer heredoc is quoted, so none of this is expanded on the way out.
@@ -100,6 +99,7 @@ pub struct Toolbox {
     key_login: bool,
     /// The local public key to install, or why it could not be read.
     key: Result<String, String>,
+    key_pending: Option<mpsc::Receiver<Result<String, String>>>,
     prompt: Prompt,
     timezone_on: bool,
     timezone: String,
@@ -110,11 +110,32 @@ pub struct Toolbox {
 
 impl Toolbox {
     pub fn new(profile: &RemoteProfile) -> Self {
+        let (key, key_pending) = if profile.agent {
+            // Agent profiles must never open any local identity file, even if one
+            // remains in the saved profile after switching authentication modes.
+            let (sender, receiver) = mpsc::channel();
+            let fingerprint = profile.agent_fingerprint.clone();
+            g_terminal::remote::runtime().spawn(async move {
+                let result = async {
+                    let keys = g_terminal::remote::agent::list_keys().await?;
+                    let mut key = g_terminal::remote::agent::select_key(&keys, &fingerprint)?;
+                    key.set_comment("");
+                    Ok::<_, anyhow::Error>(key.to_openssh()?)
+                }
+                .await
+                .map_err(|error| format!("{error:#}"));
+                let _ = sender.send(result);
+            });
+            (Err("正在读取所选 Agent 公钥…".into()), Some(receiver))
+        } else {
+            (find_public_key(&profile.identity), None)
+        };
         Self {
             user: profile.login_user(),
             aliases: false,
             key_login: false,
-            key: find_public_key(&profile.identity),
+            key,
+            key_pending,
             prompt: Prompt::Keep,
             timezone_on: false,
             timezone: DEFAULT_TIMEZONE.into(),
@@ -205,6 +226,21 @@ impl Toolbox {
         p: Palette,
         target: &str,
     ) -> Option<String> {
+        if let Some(receiver) = self.key_pending.as_ref() {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.key = result;
+                    self.key_pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100))
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.key = Err("读取 Agent 公钥未完成，请重新打开工具箱。".into());
+                    self.key_pending = None;
+                }
+            }
+        }
         let mut run = false;
         let mut cancel = false;
         let mut copy = false;
@@ -308,70 +344,40 @@ fn valid_timezone(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '+'))
 }
 
-/// The public half of the key this profile would log in with, so it can be
-/// installed on the server. An explicit identity wins, then the usual names.
+/// Resolve only a .pub file. The server toolbox never opens a private key.
 fn find_public_key(identity: &str) -> Result<String, String> {
     let identity = identity.trim();
     if !identity.is_empty() {
         let configured = identity_path(identity);
-        if configured
+        let public = if configured
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("pub"))
         {
-            return read_public_key(&configured)
-                .ok_or_else(|| format!("未找到可用的指定公钥：{}", configured.display()));
-        }
-        return public_key_from_identity(&configured);
+            configured
+        } else {
+            public_key_path(&configured)
+        };
+        return read_public_key(&public).ok_or_else(|| {
+            format!(
+                "未找到可用的配对公钥：{}。请选择公钥 (.pub) 或使用 SSH Agent。",
+                public.display()
+            )
+        });
     }
     if let Some(home) = directories::UserDirs::new().map(|d| d.home_dir().to_path_buf()) {
-        for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-            let path = home.join(".ssh").join(name);
-            let key = if path.exists() {
-                public_key_from_identity(&path).ok()
-            } else {
-                read_public_key(&public_key_path(&path))
-            };
-            if let Some(key) = key {
+        for name in ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"] {
+            if let Some(key) = read_public_key(&home.join(".ssh").join(name)) {
                 return Ok(key);
             }
         }
     }
-    Err("未找到可用的默认 SSH 密钥（~/.ssh/id_ed25519 等）".into())
+    Err("未找到可用的默认 SSH 公钥（~/.ssh/id_ed25519.pub 等）".into())
 }
 
 fn public_key_path(private_path: &Path) -> PathBuf {
     let mut path = private_path.as_os_str().to_os_string();
     path.push(".pub");
     path.into()
-}
-
-fn public_key_from_identity(path: &Path) -> Result<String, String> {
-    let secret = std::fs::read_to_string(path)
-        .map(Zeroizing::new)
-        .map_err(|error| format!("无法读取指定私钥：{}（{error}）", path.display()))?;
-    // OpenSSH stores the public portion outside the encrypted data. Other key
-    // formats can be decoded directly when they have no passphrase.
-    let key = match PrivateKey::from_openssh(secret.trim())
-        .or_else(|_| keys::decode_secret_key(&secret, None))
-    {
-        Ok(key) => key,
-        Err(keys::Error::KeyIsEncrypted) => {
-            let public = public_key_path(path);
-            return read_public_key(&public).ok_or_else(|| {
-                format!(
-                    "无法直接提取此加密私钥的公钥：{}\n请使用配对的公钥文件：{}",
-                    path.display(),
-                    public.display()
-                )
-            });
-        }
-        Err(_) => return Err(format!("无法识别私钥格式：{}", path.display())),
-    };
-    let mut public = key.public_key().clone();
-    public.set_comment("");
-    public
-        .to_openssh()
-        .map_err(|_| format!("无法从指定私钥导出公钥：{}", path.display()))
 }
 
 /// One line, and safe to drop inside single quotes in the remote script.
@@ -525,6 +531,7 @@ mod tests {
             aliases: false,
             key_login: false,
             key: Ok("ssh-ed25519 AAAA test@host".into()),
+            key_pending: None,
             prompt: Prompt::Keep,
             timezone_on: false,
             timezone: DEFAULT_TIMEZONE.into(),
@@ -652,29 +659,32 @@ mod tests {
         assert!(script.contains("sudo -- sh -c"));
         assert!(!script.contains("sudo -i"));
         let message = find_public_key("/nonexistent/g-terminal-explicit-key").unwrap_err();
-        assert!(message.contains("无法读取指定私钥"));
+        assert!(message.contains("未找到可用的配对公钥"));
         assert!(message.contains("g-terminal-explicit-key"));
     }
 
     #[test]
-    fn an_openssh_private_key_supplies_its_public_key_without_a_sidecar() {
-        use russh::keys::ssh_key::{Algorithm, LineEnding, rand_core::OsRng};
-
+    fn toolbox_uses_only_public_sidecar_and_refuses_private_file_content() {
         let folder =
             std::env::temp_dir().join(format!("gterminal-toolbox-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&folder).unwrap();
         let path = folder.join("oracle.key");
-        let mut rng = OsRng;
-        let mut private = PrivateKey::random(&mut rng, Algorithm::Ed25519).unwrap();
-        let expected = private.public_key().to_openssh().unwrap();
-        private.set_comment("owner's OpenSSH key");
-        let encrypted = private.encrypt(&mut rng, "test passphrase").unwrap();
-        for key in [private, encrypted] {
-            let pem = key.to_openssh(LineEnding::LF).unwrap();
-            std::fs::write(&path, pem.as_bytes()).unwrap();
-            assert_eq!(find_public_key(&path.to_string_lossy()).unwrap(), expected);
-        }
+        let public = public_key_path(&path);
+        // Deliberately put a public-looking line at the private path. It must
+        // not be read even when a suitable sidecar does not exist.
+        std::fs::write(&path, "ssh-ed25519 AAAA wrong@host").unwrap();
+        assert!(find_public_key(&path.to_string_lossy()).is_err());
+        std::fs::write(&public, "ssh-ed25519 AAAA correct@host").unwrap();
+        assert_eq!(
+            find_public_key(&path.to_string_lossy()).unwrap(),
+            "ssh-ed25519 AAAA correct@host"
+        );
         std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            find_public_key(&public.to_string_lossy()).unwrap(),
+            "ssh-ed25519 AAAA correct@host"
+        );
+        std::fs::remove_file(public).unwrap();
         std::fs::remove_dir(folder).unwrap();
     }
 

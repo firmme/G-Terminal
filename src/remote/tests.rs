@@ -1791,3 +1791,140 @@ fn unsafe_local_names_are_refused() {
         assert!(safe_local_name(name), "{name:?} should be allowed");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn local_agent_only_authenticates_direct_ssh_sftp_and_proxyjump_without_key_files() {
+    use agent::TEST_SOCKET;
+    use std::io::Write;
+    use std::process::{Child, Command, Stdio};
+
+    struct ScopedAgent(Child);
+    impl Drop for ScopedAgent {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            // macOS has a short Unix-socket path limit; use /tmp rather than TMPDIR.
+            let dir = tempfile::Builder::new()
+                .prefix("gt-agent-")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let socket = dir.path().join("a.sock");
+            let known_hosts = dir.path().join("known_hosts");
+            let os_agent = ScopedAgent(
+                Command::new("/usr/bin/ssh-agent")
+                    .args(["-D", "-a"])
+                    .arg(&socket)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            for _ in 0..100 {
+                if tokio::net::UnixStream::connect(&socket).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let make = || {
+                keys::PrivateKey::random(
+                    &mut ssh_key::rand_core::OsRng,
+                    ssh_key::Algorithm::Ed25519,
+                )
+                .unwrap()
+            };
+            // The client key travels into the isolated Agent via stdin. Never create a private-key file.
+            let identity = make();
+            let public = identity.public_key().clone();
+            let mut add = Command::new("/usr/bin/ssh-add")
+                .arg("-")
+                .env("SSH_AUTH_SOCK", &socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            add.stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    identity
+                        .to_openssh(ssh_key::LineEnding::LF)
+                        .unwrap()
+                        .as_bytes(),
+                )
+                .unwrap();
+            assert!(add.wait().unwrap().success());
+            drop(identity);
+            TEST_SOCKET
+                .scope(socket.clone(), async {
+                    assert_eq!(agent::list_keys().await.unwrap().len(), 1);
+                    let host_key = make();
+                    let store: Store = Arc::new(Mutex::new(HashMap::new()));
+                    let (port, server) = test_server(
+                        host_key.clone(),
+                        store.clone(),
+                        empty_nodes(),
+                        vec![public.clone()],
+                    )
+                    .await;
+                    let (jump_port, jump) =
+                        test_server(host_key.clone(), store, empty_nodes(), vec![public.clone()])
+                            .await;
+                    for p in [port, jump_port] {
+                        keys::known_hosts::learn_known_hosts_path(
+                            "127.0.0.1",
+                            p,
+                            host_key.public_key(),
+                            &known_hosts,
+                        )
+                        .unwrap();
+                    }
+                    let profile = |p| RemoteProfile {
+                        host: "127.0.0.1".into(),
+                        user: "test".into(),
+                        port: p,
+                        agent_fingerprint: agent::fingerprint(&public),
+                        identity: dir.path().join("no-private-key").display().to_string(),
+                        ..RemoteProfile::new_agent_connection()
+                    };
+                    let login = |p| {
+                        connect_inner(
+                            p,
+                            Credentials {
+                                // A valid fallback password must NOT be sent in Agent mode.
+                                password: Zeroizing::new("test-password".into()),
+                                jump_password: Zeroizing::new("test-password".into()),
+                                ..Credentials::default()
+                            },
+                            Arc::new(Mutex::new(ConnectState::default())),
+                            Arc::new(|| {}),
+                            Some(known_hosts.clone()),
+                        )
+                    };
+                    let direct = login(profile(port)).await.unwrap();
+                    direct.sftp("Agent-only integration").await.unwrap();
+                    let mut via_jump = profile(port);
+                    via_jump.jump = Some(Box::new(profile(jump_port)));
+                    let tunneled = login(via_jump.clone()).await.unwrap();
+                    tunneled.sftp("Agent-only ProxyJump").await.unwrap();
+                    agent::remove_key(&public).await.unwrap();
+                    assert!(agent::list_keys().await.unwrap().is_empty());
+                    assert!(login(profile(port)).await.is_err());
+                    drop(os_agent);
+                    assert!(login(via_jump).await.is_err());
+                    server.abort();
+                    jump.abort();
+                })
+                .await;
+        })
+        .await
+        .unwrap();
+    });
+}

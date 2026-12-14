@@ -17,6 +17,7 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+pub mod agent;
 mod copy;
 mod dir;
 mod ops;
@@ -175,6 +176,9 @@ async fn authenticate(
     passphrase: &str,
 ) -> Result<()> {
     let user = profile.login_user();
+    if profile.agent {
+        return agent::authenticate(handle, user, &profile.agent_fingerprint).await;
+    }
     if handle.authenticate_none(&user).await?.success() {
         return Ok(());
     }

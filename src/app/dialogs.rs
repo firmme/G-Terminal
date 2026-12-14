@@ -116,12 +116,13 @@ impl App {
                                         ssh_focus.request(ui, &username);
                                     }
                                     ui.end_row();
-                                    ui.label("私钥路径");
-                                    crate::dialog::private_key_field(
+                                    ui.label("认证方式");
+                                    crate::dialog::ssh_auth_field(
                                         ui,
-                                        &mut self.remote.identity,
+                                        &mut self.remote,
                                         full,
                                         p,
+                                        "profile-auth",
                                     );
                                     ui.end_row();
                                     ui.label("标签颜色");
@@ -140,7 +141,7 @@ impl App {
                                     .changed()
                                 {
                                     self.remote.jump = if enabled {
-                                        Some(Box::new(RemoteProfile::default()))
+                                        Some(Box::new(RemoteProfile::new_agent_connection()))
                                     } else {
                                         None
                                     };
@@ -169,13 +170,8 @@ impl App {
                                             edit.desired_width(full)
                                         });
                                         ui.end_row();
-                                        ui.label("私钥");
-                                        crate::dialog::private_key_field(
-                                            ui,
-                                            &mut j.identity,
-                                            full,
-                                            p,
-                                        );
+                                        ui.label("认证方式");
+                                        crate::dialog::ssh_auth_field(ui, j, full, p, "jump-auth");
                                         ui.end_row();
                                     });
                             }

@@ -48,6 +48,7 @@ use port_owner::*;
 mod quick_connect;
 mod screenshot_demo;
 mod settings;
+mod ssh_keys;
 mod sidebar;
 mod status;
 mod titlebar;
@@ -273,6 +274,7 @@ pub struct App {
     active: usize,
     next_id: u64,
     settings_open: bool,
+    ssh_keys: ssh_keys::SshKeys,
     remote_open: bool,
     help_open: bool,
     groups_open: bool,
@@ -351,6 +353,8 @@ impl App {
                 Err(e) => (Settings::default(), Some(e.to_string())),
             }
         };
+        #[cfg(target_os = "macos")]
+        g_terminal::remote::agent::set_macos_1password(settings.ssh_agent_1password);
         let app = Self::from_settings(ctx, settings, error, screenshot);
         if app.settings.auto_check_updates && app.screenshot.is_none() {
             app.start_update_check(ctx);
@@ -383,6 +387,7 @@ impl App {
             active: 0,
             next_id: 0,
             settings_open: capture_view.as_deref() == Some("settings"),
+            ssh_keys: ssh_keys::SshKeys::default(),
             remote_open: matches!(capture_view.as_deref(), Some("connection" | "serial")),
             help_open: capture_view.as_deref() == Some("help"),
             groups_open: capture_view.as_deref() == Some("groups"),
@@ -1223,7 +1228,7 @@ impl App {
                 }
             }
             Action::Remote => {
-                self.remote = RemoteProfile::default();
+                self.remote = RemoteProfile::new_agent_connection();
                 self.serial = SerialProfile::default();
                 self.serial_ports = serial::available_ports();
                 self.profile_kind = ProfileKind::Ssh;
@@ -1319,6 +1324,7 @@ impl App {
     }
     fn shortcuts(&mut self, ctx: &egui::Context) -> Option<Action> {
         if self.settings_open
+            || self.ssh_keys.is_open()
             || self.remote_open
             || self.groups_open
             || self.help_open

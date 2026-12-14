@@ -319,3 +319,33 @@ fn incompatible_or_invalid_cloud_catalog_is_rejected() {
     catalog.ssh.get_mut(&id).unwrap()["host"] = json!("-bad");
     assert!(catalog.validate().is_err());
 }
+
+#[test]
+fn agent_only_sync_is_versioned_and_selection_stays_local() {
+    let make = |ch: char| format!("SHA256:{}", ch.to_string().repeat(43));
+    let mut a = Settings::default();
+    a.profiles.push(RemoteProfile {
+        sync_id: "profile".into(),
+        host: "example.test".into(),
+        identity: "~/.ssh/legacy".into(),
+        agent_fingerprint: make('a'),
+        ..RemoteProfile::new_agent_connection()
+    });
+    let mut b = a.clone();
+    b.ssh_agent_1password = true;
+    b.profiles[0].agent_fingerprint = make('b');
+    let mut catalog = Catalog::from_settings(&a);
+    assert_eq!(catalog.version, 2);
+    assert!(catalog.validate().is_ok());
+    assert!(catalog.ssh["profile"]["agent"].as_bool().unwrap());
+    let text = serde_json::to_string(&catalog).unwrap();
+    assert!(!text.contains("agent_fingerprint"));
+    assert!(!text.contains("legacy"));
+    assert!(!text.contains("1password"));
+    catalog.apply(&mut b).unwrap();
+    assert!(b.ssh_agent_1password);
+    assert!(b.profiles[0].agent);
+    assert_eq!(b.profiles[0].agent_fingerprint, make('b'));
+    catalog.version = 1;
+    assert!(catalog.validate().is_err());
+}

@@ -100,6 +100,7 @@ impl App {
                 });
             });
         self.settings_open = open;
+        self.ssh_keys_settings(ctx, p);
         if self.settings.auto_hide_sidebar != auto_hide_before {
             self.sidebar_pinned = !self.settings.auto_hide_sidebar;
         }
@@ -255,6 +256,18 @@ impl App {
                                 .changed();
                         }
                     });
+            },
+        );
+        crate::dialog::setting_row(
+            ui,
+            Icon::Key,
+            "SSH 密钥",
+            Some("管理本机 SSH Agent 中已加载的密钥"),
+            p,
+            |ui| {
+                if ui.button("管理密钥…").clicked() {
+                    self.ssh_keys.open(&ctx);
+                }
             },
         );
         crate::dialog::setting_row(
