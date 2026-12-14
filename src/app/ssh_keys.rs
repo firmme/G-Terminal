@@ -200,13 +200,13 @@ impl SshKeys {
 impl App {
     pub(super) fn ssh_keys_settings(&mut self, ctx: &egui::Context, p: Palette) {
         #[cfg(target_os = "macos")]
-        let mut choice = self.settings.ssh_agent_1password;
+        let mut choice = self.settings.ssh_agent_provider_1p;
         #[cfg(not(target_os = "macos"))]
         let mut choice = false;
         self.ssh_keys.render(ctx, p, &mut choice);
         #[cfg(target_os = "macos")]
-        if choice != self.settings.ssh_agent_1password {
-            self.settings.ssh_agent_1password = choice;
+        if choice != self.settings.ssh_agent_provider_1p {
+            self.settings.ssh_agent_provider_1p = choice;
             self.settings_dirty_at = Some(std::time::Instant::now());
         }
     }

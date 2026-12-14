@@ -332,7 +332,7 @@ fn agent_only_sync_is_versioned_and_selection_stays_local() {
         ..RemoteProfile::new_agent_connection()
     });
     let mut b = a.clone();
-    b.ssh_agent_1password = true;
+    b.ssh_agent_provider_1p = true;
     b.profiles[0].agent_fingerprint = make('b');
     let mut catalog = Catalog::from_settings(&a);
     assert_eq!(catalog.version, 2);
@@ -343,7 +343,7 @@ fn agent_only_sync_is_versioned_and_selection_stays_local() {
     assert!(!text.contains("legacy"));
     assert!(!text.contains("1password"));
     catalog.apply(&mut b).unwrap();
-    assert!(b.ssh_agent_1password);
+    assert!(b.ssh_agent_provider_1p);
     assert!(b.profiles[0].agent);
     assert_eq!(b.profiles[0].agent_fingerprint, make('b'));
     catalog.version = 1;

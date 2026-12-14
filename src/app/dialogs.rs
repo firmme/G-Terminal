@@ -59,7 +59,7 @@ impl App {
                     ProfileKind::Ssh => {
                         crate::dialog::panel(ui, p, |ui| {
                             egui::Grid::new("connection-form")
-                                .spacing([12.0, 6.0])
+                                .spacing([12.0, 4.0])
                                 .min_col_width(80.0)
                                 .show(ui, |ui| {
                                     ui.label("主机 / IP");
@@ -149,7 +149,7 @@ impl App {
                             });
                             if let Some(j) = &mut self.remote.jump {
                                 egui::Grid::new("jump-form")
-                                    .spacing([12.0, 6.0])
+                                    .spacing([12.0, 4.0])
                                     .min_col_width(80.0)
                                     .show(ui, |ui| {
                                         ui.label("地址");

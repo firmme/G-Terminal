@@ -354,7 +354,7 @@ impl App {
             }
         };
         #[cfg(target_os = "macos")]
-        g_terminal::remote::agent::set_macos_1password(settings.ssh_agent_1password);
+        g_terminal::remote::agent::set_macos_1password(settings.ssh_agent_provider_1p);
         let app = Self::from_settings(ctx, settings, error, screenshot);
         if app.settings.auto_check_updates && app.screenshot.is_none() {
             app.start_update_check(ctx);
