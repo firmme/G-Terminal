@@ -56,6 +56,7 @@ fn run_counted(screenshot: Option<PathBuf>) -> Result<u64> {
         screenshot,
         error: None,
         repaint: None,
+        geometry_recheck: None,
     };
     event_loop.run_app(&mut runner)?;
     if let Some(error) = runner.error {
@@ -77,6 +78,7 @@ struct Runner {
     screenshot: Option<PathBuf>,
     error: Option<anyhow::Error>,
     repaint: Option<Instant>,
+    geometry_recheck: Option<Instant>,
 }
 impl Runner {
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: anyhow::Error) {
@@ -167,15 +169,30 @@ impl ApplicationHandler<Event> for Runner {
                 native.window.request_redraw();
             }
             WindowEvent::Resized(size) => {
+                let min = LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1)
+                    .to_physical::<u32>(native.window.scale_factor());
+                if size.width > 0
+                    && size.height > 0
+                    && (size.width < min.width || size.height < min.height)
+                    && native.window.is_minimized() != Some(true)
+                {
+                    self.geometry_recheck = Some(Instant::now() + GEOMETRY_SETTLE_DELAY);
+                }
                 native.repair_geometry();
                 if let Err(error) = native.gpu.resize(size.width, size.height) {
                     self.fail(event_loop, error);
                 }
             }
-            WindowEvent::Moved(_)
-            | WindowEvent::ScaleFactorChanged { .. }
+            WindowEvent::Moved(_) => native.repair_geometry(),
+            WindowEvent::ScaleFactorChanged { .. }
             | WindowEvent::Focused(true)
-            | WindowEvent::Occluded(false) => native.repair_geometry(),
+            | WindowEvent::Occluded(false) => {
+                native.repair_geometry();
+                // DPI events can precede winit applying the suggested client
+                // rectangle, and a reconnect can briefly expose the old monitor
+                // topology. Recheck after that burst, even without a redraw.
+                self.geometry_recheck = Some(Instant::now() + GEOMETRY_SETTLE_DELAY);
+            }
             WindowEvent::RedrawRequested => match native.draw() {
                 Ok(true) => event_loop.exit(),
                 Ok(false) => {}
@@ -185,19 +202,21 @@ impl ApplicationHandler<Event> for Runner {
         }
     }
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(at) = self.repaint {
-            if at <= Instant::now() {
-                if let Some(native) = &self.native {
-                    native.window.request_redraw();
-                }
-                self.repaint = None;
-                event_loop.set_control_flow(ControlFlow::Wait);
-            } else {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+        let now = Instant::now();
+        if self.geometry_recheck.is_some_and(|at| at <= now) {
+            self.geometry_recheck = None;
+            if let Some(native) = &self.native {
+                native.repair_geometry();
             }
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
         }
+        if self.repaint.is_some_and(|at| at <= now) {
+            self.repaint = None;
+            if let Some(native) = &self.native {
+                native.window.request_redraw();
+            }
+        }
+        let next = self.repaint.into_iter().chain(self.geometry_recheck).min();
+        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
     fn exiting(&mut self, _: &ActiveEventLoop) {
         if let Some(native) = &mut self.native {
@@ -210,6 +229,7 @@ impl ApplicationHandler<Event> for Runner {
 /// pixels.
 const DEFAULT_SIZE: (f64, f64) = (1280.0, 800.0);
 const MIN_SIZE: (f64, f64) = (400.0, 300.0);
+const GEOMETRY_SETTLE_DELAY: Duration = Duration::from_millis(150);
 
 /// A rectangle in physical pixels: x, y, width, height.
 type Area = (i32, i32, i32, i32);
@@ -231,7 +251,10 @@ fn repaired_geometry(
     monitors: &[Area],
     home: Option<Area>,
 ) -> Option<Area> {
-    let home = home.or_else(|| monitors.first().copied())?;
+    let first_monitor = monitors.first().copied()?;
+    let home = home
+        .filter(|area| monitors.contains(area))
+        .unwrap_or(first_monitor);
     let too_small = inner.0 < min.0 || inner.1 < min.1;
     // A piece of the title bar has to be on some screen to be draggable.
     let visible = monitors.iter().any(|&(mx, my, mw, mh)| {
@@ -742,5 +765,34 @@ mod tests {
     #[test]
     fn without_a_monitor_there_is_nothing_to_do() {
         assert_eq!(repair((0, 0, 10, 10), (10, 10), &[]), None);
+    }
+
+    #[test]
+    fn stale_current_monitor_during_reconnect_is_not_used() {
+        assert_eq!(
+            repaired_geometry(
+                (0, 0, 1920, 12),
+                (1920, 4),
+                (800, 600),
+                (2560, 1600),
+                &[],
+                Some(SCREEN),
+            ),
+            None,
+        );
+        // Once a new 200% DPI monitor is present, use physical bounds rather
+        // than the stale sliver or the old scale's startup dimensions.
+        let screen = (-2560, 0, 2560, 1440);
+        assert_eq!(
+            repaired_geometry(
+                (0, 0, 1920, 12),
+                (1920, 4),
+                (800, 600),
+                (2560, 1600),
+                &[screen],
+                Some(SCREEN),
+            ),
+            Some((-2432, 72, 2304, 1296)),
+        );
     }
 }
