@@ -409,7 +409,16 @@ pub(super) fn local_properties(entry: &LocalEntry, path: &Path) -> Properties {
 /// everything under it. The counterpart to `remote::walk_remote`, so a recursive
 /// permission change behaves the same on both sides.
 pub(super) fn walk_local(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let root_metadata = std::fs::symlink_metadata(root)?;
+    anyhow::ensure!(
+        !root_metadata.is_symlink(),
+        "无法遍历符号链接：{}",
+        root.display()
+    );
     let mut paths = vec![root.to_path_buf()];
+    if !root_metadata.is_dir() {
+        return Ok(paths);
+    }
     let mut stack = vec![root.to_path_buf()];
     while let Some(directory) = stack.pop() {
         let entries = std::fs::read_dir(&directory)

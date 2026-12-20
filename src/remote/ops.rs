@@ -146,7 +146,7 @@ pub async fn walk_remote(
 ) -> Result<Vec<String>> {
     let mut paths = vec![root.to_string()];
     let attrs = sftp.symlink_metadata(root).await?;
-    anyhow::ensure!(!attrs.is_symlink(), "Cannot walk a symbolic link: {root}");
+    anyhow::ensure!(!attrs.is_symlink(), "无法遍历符号链接：{root}");
     if !attrs.is_dir() {
         return Ok(paths);
     }

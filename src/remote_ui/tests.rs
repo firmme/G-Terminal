@@ -452,9 +452,13 @@ fn local_permissions_are_read_and_applied() {
     // changes the contents before the directory that holds them.
     apply_local_mode(&dir, 0o600, true, &progress, &wake).unwrap();
     assert_eq!(mode_of(&dir), 0o600);
-    // Put traversal back, then clear the tree.
+    // Restore both directories explicitly, in traversal order. A recursive
+    // walk cannot list children through a directory without execute access.
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    apply_local_mode(&dir, 0o700, true, &progress, &wake).unwrap();
+    assert_eq!(mode_of(&sub), 0o600);
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(walk_local(&file).unwrap(), [file]);
+    assert!(walk_local(&sub.join("link.txt")).is_err());
 
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(outside).unwrap();
