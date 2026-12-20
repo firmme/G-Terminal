@@ -248,16 +248,18 @@ pub(super) fn kind_icon(kind: &SessionKind) -> icons::Icon {
     }
 }
 
-fn profile_matches(profile: &RemoteProfile, filter: &str) -> bool {
+fn matches_filter<const N: usize>(fields: [&str; N], filter: &str) -> bool {
     filter.is_empty()
-        || [
-            profile.label(),
-            profile.host.clone(),
-            profile.user.clone(),
-            profile.group.clone(),
-        ]
-        .iter()
-        .any(|value| value.to_lowercase().contains(filter))
+        || fields
+            .iter()
+            .any(|field| field.to_lowercase().contains(filter))
+}
+
+fn profile_matches(profile: &RemoteProfile, filter: &str) -> bool {
+    matches_filter(
+        [&profile.name, &profile.host, &profile.user, &profile.group],
+        filter,
+    )
 }
 
 fn connection_row(
@@ -287,10 +289,7 @@ fn connection_row(
 }
 
 fn serial_matches(profile: &SerialProfile, filter: &str) -> bool {
-    filter.is_empty()
-        || [profile.label(), profile.port.clone(), profile.group.clone()]
-            .iter()
-            .any(|value| value.to_lowercase().contains(filter))
+    matches_filter([&profile.name, &profile.port, &profile.group], filter)
 }
 
 impl App {

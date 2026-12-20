@@ -4,7 +4,7 @@ use eframe::egui::{self, RichText};
 use g_terminal::LockExt;
 use g_terminal::{
     config::RemoteProfile,
-    remote::{self, ConnectJob, Connection, Credentials, Direction, Transfer},
+    remote::{self, ConnectJob, Connection, Credentials, Direction, Transfer, TransferStatus},
     terminal::Terminal,
     ztransfer,
 };
@@ -23,10 +23,12 @@ pub fn hint(text: &str, p: Palette) -> RichText {
 }
 
 mod dialogs;
+mod editor;
 mod local;
 mod login;
 mod menu;
 mod panes;
+mod queue;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -44,8 +46,9 @@ type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
 /// A ZMODEM transfer the file window keeps on screen while it runs.
 struct Operation {
     progress: Arc<Mutex<ztransfer::Progress>>,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     result: Outcome,
+    refresh: Option<Side>,
 }
 
 impl Operation {
@@ -62,6 +65,7 @@ impl Operation {
 
 /// One row of the local file table.
 struct LocalEntry {
+    path: PathBuf,
     name: String,
     directory: bool,
     size: u64,
@@ -104,6 +108,7 @@ fn read_local(path: &str) -> Result<Vec<LocalEntry>, String> {
         .map(|entry| {
             let metadata = entry.metadata().ok();
             LocalEntry {
+                path: entry.path(),
                 name: entry.file_name().to_string_lossy().into_owned(),
                 directory: metadata.as_ref().is_some_and(|m| m.is_dir()),
                 size: metadata.as_ref().map(|m| m.len()).unwrap_or(0),
@@ -117,11 +122,7 @@ fn read_local(path: &str) -> Result<Vec<LocalEntry>, String> {
             }
         })
         .collect();
-    rows.sort_by(|a, b| {
-        b.directory
-            .cmp(&a.directory)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    rows.sort_by_cached_key(|entry| (!entry.directory, entry.name.to_lowercase()));
     Ok(rows)
 }
 
@@ -189,13 +190,25 @@ enum ConfirmAction {
 /// A rename in progress: the name in an editable box plus what it applies to.
 struct Rename {
     name: String,
-    local: Option<PathBuf>,
-    remote: Option<RemoteTarget>,
+    target: NameTarget,
+}
+
+enum NameTarget {
+    Local(PathBuf),
+    Remote(RemoteTarget),
+    NewDirectory(String),
+}
+
+#[derive(Clone, Copy)]
+enum Side {
+    Local,
+    Remote,
 }
 
 /// One user action that put files in the queue: a single file, or a directory.
 struct BatchMeta {
     id: u64,
+    direction: Direction,
     /// What the user picked, used as the queue group's label.
     name: String,
     /// A directory pick, drawn as a tree with aggregate progress.
@@ -203,7 +216,8 @@ struct BatchMeta {
 }
 
 /// Where a directory walk leaves its result for the UI thread to collect.
-type PlanSlot = Arc<Mutex<Option<Result<Vec<remote::PlannedFile>, String>>>>;
+type PlanResult = Result<Vec<remote::PlannedFile>, String>;
+type PlanSlot = Arc<Mutex<Option<PlanResult>>>;
 
 /// A directory pick whose walk is still running.
 struct PendingBatch {
@@ -216,9 +230,7 @@ struct PendingBatch {
 /// One remote file opened in an external editor, polled for saves to send back.
 struct EditSession {
     stop: Arc<std::sync::atomic::AtomicBool>,
-    /// The scratch copy's directory, removed when the session ends. Without this
-    /// every edited file would leave a directory behind under the temp folder.
-    dir: PathBuf,
+    result: Outcome,
 }
 
 /// What a context-menu item asked for. The row loop only records it; the work
@@ -244,7 +256,9 @@ pub struct Files {
     pub connection: Arc<Connection>,
     directory: Arc<Mutex<remote::DirectoryState>>,
     remote_path: String,
+    remote_requested: String,
     local_path: String,
+    local_draft: String,
     /// Where the pane-level home buttons jump to.
     local_home: PathBuf,
     /// Captured from the first listing, which resolves `.` to the server's home.
@@ -257,11 +271,13 @@ pub struct Files {
     local: Arc<Mutex<LocalState>>,
     /// How the worker tells the UI there is something new to show.
     wake: remote::Wake,
-    name: String,
+    selection_side: Option<Side>,
     error: Option<String>,
     /// Transient confirmation, e.g. "已复制路径".
     notice: Option<String>,
-    pub transfers: Vec<Transfer>,
+    transfers: Vec<Arc<Transfer>>,
+    transfer_worker: Option<tokio::task::JoinHandle<()>>,
+    prune_at: std::time::Instant,
     operation: Option<Operation>,
     /// Conflict a running ZMODEM transfer is waiting on an answer for.
     question: Option<ztransfer::Question>,
@@ -276,7 +292,8 @@ pub struct Files {
     batches: Vec<BatchMeta>,
     batch_seq: u64,
     /// A directory pick whose walk is still running.
-    pending_batch: Option<PendingBatch>,
+    pending_batches: std::collections::VecDeque<PendingBatch>,
+    dropped: Vec<PathBuf>,
     rename: String,
     split_ratio: f32,
     /// Height the footer rows occupied last frame. The panes reserve it so the
@@ -288,8 +305,6 @@ pub struct Files {
     counting: Option<CountSlot>,
     confirm: Option<Confirm>,
     renaming: Option<Rename>,
-    /// A directory delete waiting on the server's emptiness verdict.
-    deleting: Option<RemoteTarget>,
     /// Live editor round-trips. Dropping `Files` stops them, so a closed window
     /// cannot leave a task holding the connection open.
     edits: Vec<EditSession>,
@@ -297,13 +312,15 @@ pub struct Files {
 
 impl Drop for Files {
     fn drop(&mut self) {
+        self.cancel();
+        for transfer in &self.transfers {
+            transfer.cancel();
+        }
         for session in &self.edits {
             session
                 .stop
                 .store(true, std::sync::atomic::Ordering::Release);
-            // The scratch copy has served its purpose; a closed window should not
-            // leave one directory per edited file behind.
-            let _ = std::fs::remove_dir_all(&session.dir);
+            // The editor worker only removes copies known to be unchanged.
         }
     }
 }
@@ -324,6 +341,8 @@ impl Files {
             directory: remote::list_directory(connection.clone(), ".".into(), wake(ctx)),
             connection,
             remote_path: ".".into(),
+            remote_requested: ".".into(),
+            local_draft: local_path.clone(),
             local_path,
             local_home: home.unwrap_or_else(|| PathBuf::from(".")),
             remote_home: None,
@@ -333,10 +352,12 @@ impl Files {
             remote_sort: FileSort::default(),
             local: Arc::new(Mutex::new(LocalState::default())),
             wake: wake(ctx),
-            name: String::new(),
+            selection_side: None,
             error: None,
             notice: None,
             transfers: vec![],
+            transfer_worker: None,
+            prune_at: std::time::Instant::now(),
             operation: None,
             question: None,
             questions: None,
@@ -346,7 +367,8 @@ impl Files {
             conflict: None,
             batches: vec![],
             batch_seq: 0,
-            pending_batch: None,
+            pending_batches: Default::default(),
+            dropped: Vec::new(),
             rename: String::new(),
             split_ratio: 0.5,
             // A first-frame estimate, so the window does not jump before the real
@@ -357,14 +379,22 @@ impl Files {
             counting: None,
             confirm: None,
             renaming: None,
-            deleting: None,
             edits: vec![],
         };
         this.refresh_local();
         this
     }
 
-    /// True while a ZMODEM transfer wants the window on screen.
+    /// Pending plans and deferred drops must stay bound to their SSH connection.
+    pub fn transfers_pending(&self) -> bool {
+        !self.pending_batches.is_empty()
+            || !self.dropped.is_empty()
+            || self
+                .transfers
+                .iter()
+                .any(|t| t.state.locked().status.pending())
+    }
+
     pub fn busy(&self) -> bool {
         self.operation.as_ref().is_some_and(Operation::running)
     }
@@ -386,10 +416,8 @@ impl Files {
 
     /// Asks a running transfer to stop; it aborts the peer and cleans up.
     pub fn cancel(&self) {
-        if let Some(operation) = &self.operation {
-            operation
-                .cancel
-                .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(cancel) = self.operation.as_ref().and_then(|op| op.cancel.as_ref()) {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -400,34 +428,44 @@ impl Files {
     /// `C:\Windows\WinSxS` froze the window for as long as that took.
     fn refresh_local(&mut self) {
         let path = self.local_path.clone();
-        let state = self.local.clone();
+        // Every listing owns a separate slot, so old results cannot replace newer rows.
+        let state = Arc::new(Mutex::new(LocalState {
+            path: path.clone(),
+            loading: true,
+            ..Default::default()
+        }));
+        self.local = state.clone();
         let wake = self.wake.clone();
-        {
-            let mut state = state.locked();
-            state.loading = true;
-            state.error = None;
-            state.path = path.clone();
-        }
-        // The selected row belongs to the listing being replaced.
+        self.local_sort.invalidate();
         self.selected_local = None;
         remote::runtime().spawn_blocking(move || {
             let result = read_local(&path);
             let mut state = state.locked();
-            // A slower listing for an older directory must not overwrite this one.
-            if state.path == path {
-                match result {
-                    Ok(entries) => state.entries = entries,
-                    Err(e) => state.error = Some(e),
-                }
-                state.loading = false;
+            match result {
+                Ok(entries) => state.entries = entries,
+                Err(e) => state.error = Some(e),
             }
+            state.loading = false;
+            drop(state);
             wake();
         });
     }
-    fn refresh_remote(&mut self, ctx: &egui::Context) {
-        self.directory =
-            remote::list_directory(self.connection.clone(), self.remote_path.clone(), wake(ctx));
+
+    fn list_remote(&mut self, path: String, ctx: &egui::Context) {
+        if !self.dropped.is_empty() {
+            self.dropped.clear();
+            self.error = Some("目标目录已改变，请重新拖入文件".into());
+        }
+        self.remote_requested = path.clone();
+        self.directory = remote::list_directory(self.connection.clone(), path, wake(ctx));
+        self.remote_sort.invalidate();
         self.selected_remote = None;
+    }
+
+    fn reload_remote(&mut self, ctx: &egui::Context) {
+        if !self.directory.locked().loading {
+            self.list_remote(self.remote_dir(), ctx);
+        }
     }
     fn remote_child(&self, name: &str) -> String {
         join_path(&self.directory.locked().path, name)
@@ -438,6 +476,22 @@ impl Files {
         self.directory.locked().path.clone()
     }
 
+    fn local_ready(&self) -> bool {
+        let state = self.local.locked();
+        !state.loading
+            && state.error.is_none()
+            && state.path == self.local_path
+            && self.local_draft == self.local_path
+    }
+
+    fn remote_ready(&self) -> bool {
+        let state = self.directory.locked();
+        !state.loading
+            && state.error.is_none()
+            && !state.path.is_empty()
+            && self.remote_path == self.remote_requested
+    }
+
     /// Queues a local file or directory for upload into the directory the
     /// window is showing. Used by files dropped onto the app window.
     pub fn upload_path(&mut self, path: PathBuf, ctx: &egui::Context) {
@@ -446,8 +500,12 @@ impl Files {
             self.error = Some("拖入的路径没有文件名".into());
             return;
         }
-        if self.remote_dir().is_empty() {
-            self.error = Some("远程目录还没加载完，请稍后再拖入".into());
+        if self.directory.locked().loading {
+            self.dropped.push(path);
+            return;
+        }
+        if !self.remote_ready() {
+            self.error = Some("请先确认远程目录".into());
             return;
         }
         let directory = path.is_dir();
@@ -456,14 +514,18 @@ impl Files {
     }
 
     /// Reserves the single operation slot for a short SFTP-side action.
-    fn simple(&mut self, name: &str) -> Outcome {
-        self.simple_progress(name).1
+    fn simple(&mut self, name: &str, refresh: Option<Side>) -> Outcome {
+        self.simple_progress(name, refresh).1
     }
 
     /// Like [`Self::simple`], but also hands back the progress slot so a long walk
     /// can report how far it has got. The footer and the top bar both read that
     /// slot, so the bar appears without any further plumbing.
-    fn simple_progress(&mut self, name: &str) -> (Arc<Mutex<ztransfer::Progress>>, Outcome) {
+    fn simple_progress(
+        &mut self,
+        name: &str,
+        refresh: Option<Side>,
+    ) -> (Arc<Mutex<ztransfer::Progress>>, Outcome) {
         let result = Arc::new(Mutex::new(None));
         let progress = Arc::new(Mutex::new(ztransfer::Progress {
             name: name.into(),
@@ -472,8 +534,9 @@ impl Files {
         }));
         self.operation = Some(Operation {
             progress: progress.clone(),
-            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: None,
             result: result.clone(),
+            refresh,
         });
         (progress, result)
     }
@@ -494,15 +557,19 @@ impl Files {
         let handle = ztransfer::Handle::new(name, Some(ask));
         self.operation = Some(Operation {
             progress: handle.progress.clone(),
-            cancel: handle.cancel.clone(),
+            cancel: Some(handle.cancel.clone()),
             result: result.clone(),
+            refresh: None,
         });
         Some((handle, result))
     }
 
     /// Answers and progress of a running ZMODEM transfer, for the status bar.
     pub fn operation_state(&self) -> Option<ztransfer::Progress> {
-        self.operation.as_ref().map(Operation::state)
+        self.operation
+            .as_ref()
+            .filter(|op| op.cancel.is_some())
+            .map(Operation::state)
     }
 
     fn report(&mut self, result: Result<(), String>) {
@@ -511,17 +578,47 @@ impl Files {
         }
     }
 
-    /// Reserves the single operation slot for a one-off remote action, the same way
-    /// `simple` does for the footer's mkdir/rename row.
-    fn simple_operation(&mut self) -> Outcome {
-        self.simple("文件操作")
+    fn poll_operation(&mut self, ctx: &egui::Context) {
+        let Some(operation) = &self.operation else {
+            return;
+        };
+        let Some(result) = operation.outcome() else {
+            return;
+        };
+        let refresh = operation.refresh;
+        self.operation = None;
+        match result {
+            Ok(message) => {
+                self.notice = Some(message);
+                match refresh {
+                    Some(Side::Local) => self.refresh_local(),
+                    Some(Side::Remote) => self.reload_remote(ctx),
+                    None => {}
+                }
+            }
+            Err(error) => self.error = Some(error),
+        }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, open: &mut bool, p: Palette, hide_dotfiles: bool) {
+    pub fn show(&mut self, ctx: &egui::Context, open: &mut bool, p: Palette) {
         let focus = editing::window_focus(ctx, "file-browser", *open);
-        self.show_hidden = self.show_hidden || !hide_dotfiles;
+
+        for edit in &self.edits {
+            if let Some(result) = edit.result.locked().take() {
+                match result {
+                    Ok(message) => self.notice = Some(message),
+                    Err(message) => self.error = Some(message),
+                }
+            }
+        }
+        self.poll_operation(ctx);
         self.poll_question();
         self.poll_conflict();
+        if !self.dropped.is_empty() && !self.directory.locked().loading {
+            for path in std::mem::take(&mut self.dropped) {
+                self.upload_path(path, ctx);
+            }
+        }
         self.poll_batch(ctx);
         self.poll_transfers(ctx);
         self.poll_count();
@@ -538,9 +635,7 @@ impl Files {
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("SFTP").color(p.accent));
-                if ui.checkbox(&mut self.show_hidden, "显示隐藏文件").changed() {
-                    self.refresh_local();
-                }
+                ui.checkbox(&mut self.show_hidden, "显示隐藏文件");
             });
             let mut local_next = None;
             let mut remote_next = None;
@@ -613,95 +708,19 @@ impl Files {
             }
             ui.allocate_rect(panes, egui::Sense::hover());
             if let Some(path) = local_next {
+                self.local_draft.clone_from(&path);
                 self.local_path = path;
                 self.refresh_local();
             }
             if let Some(path) = remote_next {
                 self.remote_path = path;
-                self.refresh_remote(ctx);
+                self.list_remote(self.remote_path.clone(), ctx);
             }
             if let Some(action) = menu {
                 self.dispatch(action, ctx);
             }
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(egui::Button::new("上传 →").min_size(egui::vec2(80.0, 0.0)))
-                    .clicked()
-                    && let Some(path) = self.selected_local.clone()
-                {
-                    let directory = path.is_dir();
-                    let remote = self.remote_child(&file_name_of(&path));
-                    self.transfer(path, remote, Direction::Upload, directory, ctx);
-                }
-                if ui
-                    .add(egui::Button::new("← 下载").min_size(egui::vec2(80.0, 0.0)))
-                    .clicked()
-                    && let Some(e) = self.selected_remote.clone()
-                {
-                    if !remote::safe_local_name(&e.name) {
-                        self.error = Some("服务器返回了非法文件名".into());
-                    } else {
-                        let directory = e.directory;
-                        self.transfer(
-                            PathBuf::from(&self.local_path).join(&e.name),
-                            self.remote_child(&e.name),
-                            Direction::Download,
-                            directory,
-                            ctx,
-                        );
-                    }
-                }
-                ui.separator();
-                editing::field_with(ui, &mut self.name, |edit| edit.desired_width(160.0));
-                let mut op = None;
-                if ui
-                    .add(egui::Button::new("建目录").min_size(egui::vec2(80.0, 0.0)))
-                    .clicked()
-                {
-                    op = Some(0);
-                }
-                if ui
-                    .add(egui::Button::new("重命名").min_size(egui::vec2(80.0, 0.0)))
-                    .clicked()
-                {
-                    op = Some(1);
-                }
-                if let Some(op) = op {
-                    if self.name.is_empty() || self.name.contains(['/', '\\']) || self.name == ".."
-                    {
-                        self.error = Some("请输入有效文件名".into());
-                    } else {
-                        let connection = self.connection.clone();
-                        let target = self.remote_child(&self.name);
-                        let source = self
-                            .selected_remote
-                            .as_ref()
-                            .map(|e| self.remote_child(&e.name));
-                        let state = self.simple("新建目录 / 重命名");
-                        let wake = wake(ctx);
-                        remote::runtime().spawn(async move {
-                            let result: anyhow::Result<()> = async {
-                                let sftp = connection.sftp("新建目录或重命名").await?;
-                                if op == 0 {
-                                    sftp.create_dir(target).await?;
-                                } else if let Some(source) = source {
-                                    sftp.rename(source, target).await?;
-                                } else {
-                                    anyhow::bail!("请先选择远程文件");
-                                }
-                                Ok(())
-                            }
-                            .await;
-                            let result = result
-                                .map(|_| "操作完成，请刷新".to_string())
-                                .map_err(|e| e.to_string());
-                            *state.locked() = Some(result);
-                            wake();
-                        });
-                    }
-                }
-            });
+            self.file_toolbar(ui, ctx);
             if let Some(operation) = &self.operation {
                 let state = operation.state();
                 ui.horizontal_wrapped(|ui| {
@@ -724,7 +743,8 @@ impl Files {
                     } else {
                         ui.label(hint(&state.message, p));
                     }
-                    if operation.running()
+                    if let Some(cancel) = &operation.cancel
+                        && operation.running()
                         && crate::icons::icon_button(
                             ui,
                             crate::icons::Icon::Close,
@@ -734,9 +754,7 @@ impl Files {
                         .on_hover_text("取消")
                         .clicked()
                     {
-                        operation
-                            .cancel
-                            .store(true, std::sync::atomic::Ordering::Release);
+                        cancel.store(true, std::sync::atomic::Ordering::Release);
                     }
                 });
                 match operation.outcome() {
@@ -749,8 +767,13 @@ impl Files {
                     None => {}
                 }
             }
-            if let Some(error) = &self.error {
-                ui.colored_label(p.danger, error);
+            if let Some(error) = self.error.clone() {
+                ui.horizontal(|ui| {
+                    if crate::icons::close_button(ui, p, "关闭").clicked() {
+                        self.error = None;
+                    }
+                    ui.colored_label(p.danger, error);
+                });
             }
             if let Some(notice) = self.notice.clone() {
                 ui.horizontal(|ui| {
@@ -760,67 +783,7 @@ impl Files {
                     }
                 });
             }
-            ui.label("传输队列");
-            egui::ScrollArea::vertical()
-                .id_salt("transfers")
-                .max_height(150.0)
-                .show(ui, |ui| {
-                    for batch in &self.batches {
-                        let members: Vec<&Transfer> = self
-                            .transfers
-                            .iter()
-                            .filter(|t| t.batch == batch.id)
-                            .collect();
-                        let Some(first) = members.first() else {
-                            continue;
-                        };
-                        if !batch.directory {
-                            transfer_row(ui, first, p, ctx, false);
-                            continue;
-                        }
-                        let planned: u64 = members.iter().map(|t| t.planned).sum();
-                        let settled: u64 = members
-                            .iter()
-                            .map(|t| {
-                                let s = t.state.locked();
-                                // Count skipped files as settled too.
-                                if s.finished { t.planned } else { s.done }
-                            })
-                            .sum();
-                        let finished = members.iter().filter(|t| t.state.locked().finished).count();
-                        ui.horizontal(|ui| {
-                            direction_mark(ui, batch_direction(&members), p);
-                            ui.label(RichText::new(format!("{}/", batch.name)));
-                            ui.add(
-                                egui::ProgressBar::new(if planned == 0 {
-                                    0.0
-                                } else {
-                                    settled as f32 / planned as f32
-                                })
-                                .desired_width(160.0)
-                                .show_percentage(),
-                            );
-                            ui.label(hint(
-                                &format!(
-                                    "{} / {} · {}/{} 个文件",
-                                    format_size(settled),
-                                    format_size(planned),
-                                    finished,
-                                    members.len()
-                                ),
-                                p,
-                            ));
-                        });
-                        if let Some(active) = members
-                            .iter()
-                            .find(|t| t.active.load(std::sync::atomic::Ordering::Acquire))
-                        {
-                            ui.indent(batch.id, |ui| {
-                                transfer_row(ui, active, p, ctx, true);
-                            });
-                        }
-                    }
-                });
+            self.show_queue(ui, ctx, p);
             self.footer_height = (ui.min_rect().bottom() - panes.bottom()).max(0.0);
         });
         // Outside the window closure, where `self` is free to move again.

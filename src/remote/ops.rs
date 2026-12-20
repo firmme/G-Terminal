@@ -137,7 +137,7 @@ pub async fn set_owner(
 
 /// Every path at or below `root`, parents before their children.
 ///
-/// A symlink is listed but never descended into. `read_dir` follows links, so
+/// Symlinks are excluded from permission changes. `read_dir` follows links, so
 /// descending into one that points at an ancestor would walk forever — the same
 /// reason the recursive delete refuses to follow them.
 pub async fn walk_remote(
@@ -145,15 +145,17 @@ pub async fn walk_remote(
     root: &str,
 ) -> Result<Vec<String>> {
     let mut paths = vec![root.to_string()];
+    let attrs = sftp.symlink_metadata(root).await?;
+    anyhow::ensure!(!attrs.is_symlink(), "Cannot walk a symbolic link: {root}");
+    if !attrs.is_dir() {
+        return Ok(paths);
+    }
     let mut queue = std::collections::VecDeque::from([root.to_string()]);
     while let Some(directory) = queue.pop_front() {
-        // A file has no children; asking would only raise an error.
-        let Ok(entries) = sftp.read_dir(&directory).await else {
-            continue;
-        };
+        let entries = sftp.read_dir(&directory).await?;
         for entry in entries {
             let name = entry.file_name();
-            if name == "." || name == ".." {
+            if name == "." || name == ".." || entry.file_type().is_symlink() {
                 continue;
             }
             let child = join_remote(&directory, &name);

@@ -118,7 +118,9 @@ impl App {
                                 self.error = Some(e.clone());
                             }
                         }
-                        if let Some(c) = &s.remote {
+                        if let Some(c) = &s.remote
+                            && link == SessionStatus::Live
+                        {
                             let forwards = c.forwarding.locked().clone();
                             if !forwards.is_empty() {
                                 let chip = status_chip(

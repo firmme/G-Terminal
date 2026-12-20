@@ -688,8 +688,7 @@ fn native_ssh_sftp_resume_proxyjump_and_forwarding() {
                 done: 0,
                 total: 0,
                 message: String::new(),
-                running: true,
-                finished: false,
+                status: TransferStatus::Running,
             }));
             let wake: Wake = Arc::new(|| {});
             let control = test_control(false);
@@ -790,8 +789,16 @@ fn native_ssh_sftp_resume_proxyjump_and_forwarding() {
                     .is_err()
             );
             assert!(trust_state.lock().unwrap().trust.is_none());
+            let split = crate::session::Session::from_remote(
+                connection.clone(),
+                100,
+                Arc::new(|| {}),
+                None,
+            );
+            drop(split);
+            assert!(!connection.forwarding.lock().unwrap().is_empty());
             drop(session);
-            connection.stop_forwards();
+            assert!(connection.forwarding.lock().unwrap().is_empty());
             drop(connection);
             server.abort();
             jump_server.abort();
@@ -1174,7 +1181,26 @@ fn only_the_edit_round_trip_may_replace_an_existing_target() {
             );
 
             // The edit round-trip is allowed to.
-            put(&connection, "/remote.txt", &local).await.unwrap();
+            use sha2::{Digest, Sha256};
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            assert!(
+                put(&connection, "/remote.txt", &local, [0; 32], &stop)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                store.lock().unwrap().get("/remote.txt").unwrap(),
+                b"original"
+            );
+            put(
+                &connection,
+                "/remote.txt",
+                &local,
+                Sha256::digest(b"original").into(),
+                &stop,
+            )
+            .await
+            .unwrap();
             assert_eq!(store.lock().unwrap().get("/remote.txt").unwrap(), b"edited");
 
             drop(connection);
@@ -1209,7 +1235,7 @@ fn local_walk_lists_directories_before_their_children() {
 
     let names: Vec<String> = directories
         .iter()
-        .map(|p| relative_to(&root, p, true).unwrap())
+        .map(|p| relative_to(&root, p).unwrap())
         .collect();
     assert!(names.contains(&"sub".to_string()), "{names:?}");
     assert!(names.contains(&"empty".to_string()), "{names:?}");
@@ -1221,7 +1247,7 @@ fn local_walk_lists_directories_before_their_children() {
 
     let mut listed: Vec<String> = files
         .iter()
-        .map(|(p, _)| relative_to(&root, p, true).unwrap())
+        .map(|(p, _)| relative_to(&root, p).unwrap())
         .collect();
     listed.sort();
     assert_eq!(
@@ -1326,7 +1352,7 @@ fn plan_download_builds_the_local_tree_and_lists_the_files() {
                 .iter()
                 // Normalised to `/` so the expectation reads the same on both
                 // platforms; the real path keeps the local separator.
-                .map(|f| relative_to(&root, &f.local, true).unwrap())
+                .map(|f| relative_to(&root, &f.local).unwrap())
                 .collect();
             locals.sort();
             assert_eq!(locals, ["sub/deep.txt", "top.txt"]);
@@ -1355,8 +1381,7 @@ async fn upload_file(
         done: 0,
         total: 0,
         message: String::new(),
-        finished: false,
-        running: true,
+        status: TransferStatus::Running,
     }));
     let wake: Wake = Arc::new(|| {});
     transfer_file(
@@ -1625,14 +1650,8 @@ fn walking_lists_every_path_without_following_links() {
             paths.sort();
             assert_eq!(
                 paths,
-                [
-                    "/perm",
-                    "/perm/loop",
-                    "/perm/sub",
-                    "/perm/sub/deep.txt",
-                    "/perm/top.txt"
-                ],
-                "every path once, and the link not descended into"
+                ["/perm", "/perm/sub", "/perm/sub/deep.txt", "/perm/top.txt"],
+                "only non-link paths are permission targets"
             );
             // The parent has to come first, so a caller can act on it before its
             // children.
@@ -1640,6 +1659,11 @@ fn walking_lists_every_path_without_following_links() {
             let position = |needle: &str| raw.iter().position(|p| p == needle).unwrap();
             assert!(position("/perm") < position("/perm/sub"));
             assert!(position("/perm/sub") < position("/perm/sub/deep.txt"));
+            assert_eq!(
+                walk_remote(&sftp, "/perm/top.txt").await.unwrap(),
+                ["/perm/top.txt"]
+            );
+            assert!(walk_remote(&sftp, "/perm/loop").await.is_err());
 
             drop(connection);
             server.abort();

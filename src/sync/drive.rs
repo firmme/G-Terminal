@@ -15,6 +15,8 @@ pub struct Outcome {
     pub input: Catalog,
     pub merged: Catalog,
     baseline_path: PathBuf,
+    // Held until the UI has saved the result and committed the common base.
+    _sync_lock: std::fs::File,
 }
 
 impl Outcome {
@@ -29,7 +31,15 @@ impl Outcome {
     }
 }
 
-pub fn synchronise(local: Catalog, preference: Preference) -> Result<Outcome> {
+pub fn synchronise(settings: &crate::config::Settings, preference: Preference) -> Result<Outcome> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(crate::config::Settings::path().with_extension("sync.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    let local = Catalog::from_settings(&settings.refreshed_for_sync()?);
     local.validate()?;
     let client = http_client()?;
     let token = auth::refresh(&client)?;
@@ -64,6 +74,7 @@ pub fn synchronise(local: Catalog, preference: Preference) -> Result<Outcome> {
     };
     let merged = merge_and_upload(&store, &base, &local, preference)?;
     Ok(Outcome {
+        _sync_lock: lock,
         input: local,
         merged,
         baseline_path,

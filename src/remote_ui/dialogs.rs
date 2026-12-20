@@ -4,6 +4,17 @@
 use super::*;
 use g_terminal::LockExt;
 
+impl PermissionEdit {
+    fn changes_mode(&self) -> bool {
+        match &self.target {
+            PermTarget::Local(_) => true,
+            PermTarget::Remote(target) => {
+                self.mode != (target.entry.perms.unwrap_or(0o644) & 0o7777)
+            }
+        }
+    }
+}
+
 /// A checkbox for one permission bit.
 pub(super) fn bit_box(ui: &mut egui::Ui, mode: &mut u32, label: &str, mask: u32) -> egui::Response {
     let mut on = *mode & mask != 0;
@@ -76,19 +87,41 @@ pub(super) fn permission_editor(
         ui.horizontal(|ui| {
             ui.label(hint("所有者", p));
             editing::field_with(ui, &mut edit.owner, |field| {
-                field.desired_width(96.0).hint_text("uid 或用户名")
+                field.desired_width(96.0).hint_text("保持原所有者")
             });
             ui.label(hint("用户组", p));
             editing::field_with(ui, &mut edit.group, |field| {
-                field.desired_width(96.0).hint_text("gid 或组名")
+                field.desired_width(96.0).hint_text("保持原用户组")
             });
         });
     }
-    ui.checkbox(&mut edit.recursive, "递归应用到该目录下所有内容");
+    let directory = match &edit.target {
+        PermTarget::Local(path) => path.is_dir(),
+        PermTarget::Remote(target) => target.entry.directory,
+    };
+    if directory {
+        ui.checkbox(&mut edit.recursive, "包括子目录和文件");
+    }
+    let mut changes = Vec::new();
+    if edit.changes_mode() {
+        changes.push(format!("权限 {:04o}", edit.mode));
+    }
+    if !edit.owner.trim().is_empty() {
+        changes.push(format!("所有者 {}", edit.owner.trim()));
+    }
+    if !edit.group.trim().is_empty() {
+        changes.push(format!("用户组 {}", edit.group.trim()));
+    }
+    if changes.is_empty() {
+        return (false, false);
+    }
 
     match edit.counted {
         Some(count) => {
-            ui.colored_label(p.warn, format!("将修改 {count} 个条目，确认吗？"));
+            ui.colored_label(
+                p.warn,
+                format!("将修改 {count} 个条目 · {}", changes.join("、")),
+            );
             ui.horizontal(|ui| {
                 if ui.button("确认修改").clicked() {
                     apply = true;
@@ -192,104 +225,19 @@ impl Files {
         }
     }
 
-    /// Deletes a local file or tree on a worker thread. `remove_dir_all` over a
-    /// large tree used to run inline and freeze the window for its duration.
     pub(super) fn delete_local(&mut self, path: PathBuf) {
-        let state = self.simple_operation();
+        let state = self.simple("移至回收站", Some(Side::Local));
         let wake = self.wake.clone();
         remote::runtime().spawn_blocking(move || {
-            let outcome = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            *state.locked() = Some(match outcome {
-                Ok(()) => Ok(format!("已删除 {}", file_name_of(&path))),
-                Err(e) => Err(format!("删除失败：{e}")),
-            });
+            *state.locked() =
+                Some(trash(&path).map(|()| format!("已移除 {}", file_name_of(&path))));
             wake();
         });
     }
 
     pub(super) fn delete_remote(&mut self, target: RemoteTarget, ctx: &egui::Context) {
-        let loaded = self.simple_operation();
+        let loaded = self.simple("删除远程文件", Some(Side::Remote));
         spawn_delete_remote(self.connection.clone(), target, loaded, ctx);
-    }
-
-    /// Fetches a remote file into a scratch directory and opens it. In edit mode the
-    /// copy is watched, and every save is sent back over the original.
-    pub(super) fn open_remote(&mut self, target: RemoteTarget, edit: bool, ctx: &egui::Context) {
-        if target.entry.directory {
-            self.error = Some("目录不能打开；双击进入即可".into());
-            return;
-        }
-        if !remote::safe_local_name(&target.entry.name) {
-            self.error = Some("服务器返回了非法文件名".into());
-            return;
-        }
-        let Some(dir) = scratch_dir(self.edits.len()) else {
-            self.error = Some("无法创建临时目录".into());
-            return;
-        };
-        let local = dir.join(&target.entry.name);
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if edit {
-            self.edits.push(EditSession {
-                stop: stop.clone(),
-                dir: dir.clone(),
-            });
-        }
-        let connection = self.connection.clone();
-        let remote = target.path.clone();
-        let state = self.simple_operation();
-        let wake = wake(ctx);
-        remote::runtime().spawn(async move {
-            let fail = |state: &Outcome, message: String| {
-                *state.locked() = Some(Err(message));
-            };
-            if let Err(e) = remote::fetch(&connection, &remote, &local).await {
-                fail(&state, format!("{e:#}"));
-                wake();
-                return;
-            }
-            *state.locked() = Some(Ok(if edit {
-                "已打开，保存后自动回传".into()
-            } else {
-                "已下载并打开".into()
-            }));
-            wake();
-            let opened = if edit {
-                edit_with(&local)
-            } else {
-                reveal(&local)
-            };
-            if let Err(e) = opened {
-                fail(&state, e);
-                wake();
-                return;
-            }
-            if !edit {
-                return;
-            }
-            // Watch the scratch copy and push every save back. The staleness check
-            // runs again after a settle delay so a half-written file is not sent.
-            let mut last = save_stamp(&local);
-            while !stop.load(std::sync::atomic::Ordering::Acquire) {
-                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                let now = save_stamp(&local);
-                if now == last {
-                    continue;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
-                last = save_stamp(&local);
-                let outcome = remote::put(&connection, &remote, &local).await;
-                *state.locked() = Some(match outcome {
-                    Ok(()) => Ok("已回传".into()),
-                    Err(e) => Err(format!("回传失败：{e:#}")),
-                });
-                wake();
-            }
-        });
     }
 
     /// Walks the tree to count what a recursive change would touch, so the
@@ -359,9 +307,14 @@ impl Files {
         let Some(edit) = &properties.editable else {
             return;
         };
+        let change_mode = edit.changes_mode();
         let (mode, recursive) = (edit.mode, edit.recursive);
         let (owner, group) = (edit.owner.clone(), edit.group.clone());
-        let (progress, outcome) = self.simple_progress("修改权限");
+        let side = match &edit.target {
+            PermTarget::Local(_) => Side::Local,
+            PermTarget::Remote(_) => Side::Remote,
+        };
+        let (progress, outcome) = self.simple_progress("修改权限", Some(side));
         let wake = self.wake.clone();
         match &edit.target {
             PermTarget::Local(path) => {
@@ -392,20 +345,22 @@ impl Files {
                             vec![path.clone()]
                         };
                         let total = paths.len().max(1);
-                        // Hoisted out of the loop: `||` cannot be mixed into a
-                        // let-chain, and nesting the two conditions only to satisfy
-                        // clippy would read worse than naming the question once.
-                        let owner_wanted = uid.is_some() || gid.is_some();
-                        // A refusal of the ownership half is recorded, not raised:
-                        // the mode change is the part most servers allow, and losing
-                        // it because the user is not root would be the wrong trade.
-                        let mut refused = None;
-                        for (index, target) in paths.iter().enumerate() {
-                            remote::set_permissions(&sftp, target, mode).await?;
-                            if owner_wanted
-                                && let Err(e) = remote::set_owner(&sftp, target, uid, gid).await
-                            {
-                                refused.get_or_insert(format!("{e:#}"));
+                        // The walk is breadth-first. Change children before their parents.
+                        for (index, target) in paths.iter().rev().enumerate() {
+                            let attrs = sftp.symlink_metadata(target.as_str()).await?;
+                            anyhow::ensure!(!attrs.is_symlink(), "路径已变为符号链接：{target}");
+                            if uid.is_some() || gid.is_some() {
+                                // SFTP v3 transmits UID and GID as a pair.
+                                let user = uid
+                                    .or(attrs.uid)
+                                    .ok_or_else(|| anyhow::anyhow!("无法读取 {target} 的所有者"))?;
+                                let group = gid
+                                    .or(attrs.gid)
+                                    .ok_or_else(|| anyhow::anyhow!("无法读取 {target} 的用户组"))?;
+                                remote::set_owner(&sftp, target, Some(user), Some(group)).await?;
+                            }
+                            if change_mode {
+                                remote::set_permissions(&sftp, target, mode).await?;
                             }
                             if let Ok(mut state) = progress.lock() {
                                 state.done = index as u64 + 1;
@@ -414,11 +369,7 @@ impl Files {
                             }
                             wake();
                         }
-                        Ok(match refused {
-                            Some(e) => format!("权限已修改，所有者未修改：{e}"),
-                            None if recursive => format!("已修改 {} 个条目", paths.len()),
-                            None => "权限已修改".into(),
-                        })
+                        Ok(format!("已修改 {} 个条目", paths.len()))
                     }
                     .await;
                     *outcome.locked() = Some(result.map_err(|e| format!("{e:#}")));
@@ -496,8 +447,10 @@ impl Files {
             if apply {
                 self.apply_permissions(&properties);
             }
-            if open {
+            if open && !apply {
                 self.properties = Some(properties);
+            } else {
+                self.counting = None;
             }
         }
 
@@ -505,7 +458,12 @@ impl Files {
             let mut open = true;
             let mut window_open = true;
             let mut submit = false;
-            crate::dialog::Dialog::new("重命名", crate::icons::Icon::FileText, p)
+            let title = if matches!(rename.target, NameTarget::NewDirectory(_)) {
+                "新建远程目录"
+            } else {
+                "重命名"
+            };
+            crate::dialog::Dialog::new(title, crate::icons::Icon::FileText, p)
                 .open(&mut window_open)
                 .collapsible(false)
                 .resizable(false)
@@ -517,11 +475,14 @@ impl Files {
                     let edit =
                         editing::field_with(ui, &mut rename.name, |edit| edit.desired_width(width));
                     rename_focus.request(ui, &edit);
-                    let valid = !rename.name.is_empty()
+                    let valid = !rename.name.trim().is_empty()
+                        && rename.name != "."
+                        && (!matches!(rename.target, NameTarget::Local(_))
+                            || remote::safe_local_name(&rename.name))
                         && !rename.name.contains(['/', '\\'])
                         && rename.name != "..";
-                    if !valid {
-                        ui.colored_label(p.danger, "名称不能为空，也不能包含斜杠或 ..");
+                    if !valid && !rename.name.is_empty() {
+                        ui.colored_label(p.danger, "名称无效");
                     }
                     crate::dialog::footer(ui, |ui| {
                         if crate::dialog::secondary(ui, "取消").clicked() {
@@ -547,16 +508,37 @@ impl Files {
                 let taken = self.renaming.take();
                 if let Some(mut rename) = taken {
                     let name = std::mem::take(&mut rename.name);
-                    if let Some(path) = rename.local {
-                        rename_local(&path, &name, &mut self.error, &mut self.notice);
-                    } else if let Some(target) = rename.remote {
-                        let to = join_path(&parent_path(&target.path), &name);
-                        let loaded = self.simple_operation();
-                        spawn_rename_remote(self.connection.clone(), target, to, loaded, ctx);
+                    match rename.target {
+                        NameTarget::Local(path) => {
+                            rename_local(&path, &name, &mut self.error, &mut self.notice);
+                            self.refresh_local();
+                        }
+                        NameTarget::Remote(target) => {
+                            let to = join_path(&parent_path(&target.path), &name);
+                            let result = self.simple("重命名", Some(Side::Remote));
+                            spawn_rename_remote(self.connection.clone(), target, to, result, ctx);
+                        }
+                        NameTarget::NewDirectory(parent) => {
+                            let path = join_path(&parent, &name);
+                            let result = self.simple("新建目录", Some(Side::Remote));
+                            let connection = self.connection.clone();
+                            let wake = wake(ctx);
+                            remote::runtime().spawn(async move {
+                                let created = async {
+                                    let sftp = connection.sftp("新建目录").await?;
+                                    remote::create_dir(&sftp, &path).await
+                                }
+                                .await;
+                                *result.locked() = Some(
+                                    created
+                                        .map(|()| "已新建目录".into())
+                                        .map_err(|e| format!("{e:#}")),
+                                );
+                                wake();
+                            });
+                        }
                     }
                 }
-                self.refresh_local();
-                self.refresh_remote(ctx);
             } else if !open {
                 self.renaming = None;
             }
@@ -577,7 +559,12 @@ impl Files {
                     ui.add(egui::Label::new(RichText::new(message).color(p.warn)).wrap());
                     ui.add_space(4.0);
                     crate::dialog::footer(ui, |ui| {
-                        if crate::dialog::primary(ui, "删除", p).clicked() {
+                        let label = if matches!(confirm.action, ConfirmAction::DeleteLocal(_)) {
+                            "移至回收站"
+                        } else {
+                            "永久删除"
+                        };
+                        if crate::dialog::primary(ui, label, p).clicked() {
                             answer = Some(true);
                         }
                         let cancel = crate::dialog::secondary(ui, "取消");
@@ -602,35 +589,6 @@ impl Files {
                     }
                 }
                 Some(false) => self.confirm = None,
-                None => {}
-            }
-        }
-
-        // A directory delete waits here for the server to report whether the
-        // directory holds anything, which decides if it needs confirming.
-        if let Some(target) = self.deleting.clone() {
-            let probe = self.operation.as_ref().and_then(Operation::outcome);
-            match probe {
-                Some(Ok(verdict)) => {
-                    self.deleting = None;
-                    self.operation = None;
-                    if verdict.is_empty() {
-                        self.delete_remote(target, ctx);
-                    } else {
-                        self.confirm = Some(Confirm {
-                            message: format!(
-                                "目录 {} 非空，将连同其中所有内容一并删除。",
-                                target.entry.name
-                            ),
-                            action: ConfirmAction::DeleteRemote(target),
-                        });
-                    }
-                }
-                Some(Err(e)) => {
-                    self.deleting = None;
-                    self.operation = None;
-                    self.error = Some(e);
-                }
                 None => {}
             }
         }

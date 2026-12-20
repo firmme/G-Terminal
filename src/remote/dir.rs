@@ -23,7 +23,7 @@ pub struct Entry {
 #[derive(Default)]
 pub struct DirectoryState {
     pub path: String,
-    pub entries: Vec<Entry>,
+    pub entries: Arc<[Entry]>,
     pub error: Option<String>,
     pub loading: bool,
 }
@@ -70,7 +70,7 @@ pub fn list_directory(
         match result {
             Ok((path, entries)) => {
                 s.path = path;
-                s.entries = entries;
+                s.entries = entries.into();
             }
             Err(e) => s.error = Some(format!("{e:#}")),
         }

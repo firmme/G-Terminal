@@ -262,25 +262,30 @@ pub(super) fn editor_program() -> Option<String> {
     })
 }
 
-/// A scratch directory for one editor round-trip. The index keeps two files that
-/// share a name from colliding.
+/// Each external open gets an isolated directory, even for repeated previews.
 pub(super) fn scratch_dir(index: usize) -> Option<PathBuf> {
     let dir = std::env::temp_dir()
         .join("gterminal-edit")
-        .join(format!("{}-{index}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok()?;
+        .join(format!("{}-{index}", uuid::Uuid::new_v4()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(&dir).ok()?;
     Some(dir)
 }
 
 /// What the editor round-trip watches: size plus modification time.
-pub(super) fn save_stamp(path: &Path) -> Option<(u64, u64)> {
+pub(super) fn save_stamp(path: &Path) -> Option<(u64, u128)> {
     let metadata = std::fs::metadata(path).ok()?;
     let mtime = metadata
         .modified()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
-        .as_secs();
+        .as_nanos();
     Some((metadata.len(), mtime))
 }
 
@@ -290,13 +295,63 @@ pub(super) fn file_name_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Whether a local directory holds anything, so the caller can decide whether an
-/// irreversible delete needs confirming. An unreadable directory counts as
-/// non-empty, which errs toward asking.
-pub(super) fn dir_is_empty_locally(path: &Path) -> bool {
-    std::fs::read_dir(path)
-        .map(|mut entries| entries.next().is_none())
-        .unwrap_or(false)
+/// Use the platform trash action. Never fall back to an unattended permanent delete.
+#[cfg(windows)]
+pub(super) fn trash(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::UI::Shell::{
+            FO_DELETE, FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_WANTNUKEWARNING,
+            SHFILEOPSTRUCTW, SHFileOperationW,
+        },
+        core::PCWSTR,
+    };
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let source: Vec<_> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut operation = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(source.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOF_NO_CONNECTED_ELEMENTS).0 as u16,
+        ..Default::default()
+    };
+    // SAFETY: source is a live double-NUL-terminated list containing one absolute path.
+    let code = unsafe { SHFileOperationW(&mut operation) };
+    let aborted = operation.fAnyOperationsAborted;
+    if code != 0 {
+        Err(format!("移至回收站失败 ({code})"))
+    } else if aborted.as_bool() {
+        Err("已取消".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn trash(path: &Path) -> Result<(), String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    let output = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "tell application \"Finder\" to delete (POSIX file (item 1 of argv))",
+            "-e",
+            "end run",
+        ])
+        .arg(path)
+        .output();
+    #[cfg(not(target_os = "macos"))]
+    let output = Command::new("gio").args(["trash", "--"]).arg(path).output();
+    let output = output.map_err(|e| format!("无法访问回收站：{e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "移至回收站失败：{}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 pub(super) fn rename_local(
@@ -359,13 +414,14 @@ pub(super) fn walk_local(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     while let Some(directory) = stack.pop() {
         let entries = std::fs::read_dir(&directory)
             .map_err(|e| anyhow::anyhow!("无法读取 {}：{e}", directory.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
+        for entry in entries {
+            let path = entry?.path();
             // `symlink_metadata` does not follow the link, so a symlinked
             // directory is recorded but never descended.
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.is_symlink() {
                 continue;
-            };
+            }
             paths.push(path.clone());
             if metadata.is_dir() {
                 stack.push(path);
@@ -396,9 +452,8 @@ pub(super) fn apply_local_mode(
     paths.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     let total = paths.len().max(1);
     for (index, target) in paths.iter().enumerate() {
-        let is_symlink = std::fs::symlink_metadata(target)
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false);
+        let is_symlink =
+            std::fs::symlink_metadata(target).map(|metadata| metadata.file_type().is_symlink())?;
         if !is_symlink {
             std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode))
                 .map_err(|e| anyhow::anyhow!("无法修改 {}：{e}", target.display()))?;
@@ -433,7 +488,7 @@ pub(super) fn apply_local_mode(
 pub(super) fn remote_properties(target: &RemoteTarget, perms: String) -> Properties {
     // Seeded from what the listing already reported, so the dialog opens on the
     // entry's real mode rather than a guess.
-    let mode = target.entry.perms.unwrap_or(0o644);
+    let mode = target.entry.perms.unwrap_or(0o644) & 0o7777;
     Properties {
         name: target.entry.name.clone(),
         path: target.path.clone(),
@@ -445,21 +500,12 @@ pub(super) fn remote_properties(target: &RemoteTarget, perms: String) -> Propert
         size: (!target.entry.directory).then_some(target.entry.size),
         mtime: target.entry.mtime.map(|t| format_time(u64::from(t))),
         perms: Some(perms),
-        editable: Some(PermissionEdit {
+        editable: (!target.entry.symlink).then(|| PermissionEdit {
             target: PermTarget::Remote(target.clone()),
             mode,
-            // SFTP carries ids, not names, so these start as numbers. A name typed
-            // here is resolved on the server before anything is sent.
-            owner: target
-                .entry
-                .uid
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
-            group: target
-                .entry
-                .gid
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
+            // Empty means preserve each entry's own owner and group.
+            owner: String::new(),
+            group: String::new(),
             recursive: false,
             counted: None,
         }),

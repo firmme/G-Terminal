@@ -173,6 +173,54 @@ impl Settings {
         Ok(settings)
     }
 
+    /// A missing or malformed collection must never be interpreted as a cloud deletion.
+    pub fn refreshed_for_sync(&self) -> Result<Self> {
+        let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(Self::path())?)?;
+        let mut updated = self.merge_disk(&disk)?;
+        if !updated.onedrive_enabled {
+            bail!("同步已在其他窗口断开");
+        }
+        crate::sync::ensure_ids(&mut updated);
+        Ok(updated)
+    }
+
+    pub(super) fn merge_disk(&self, disk: &serde_json::Value) -> Result<Self> {
+        let base = self.baseline.as_ref().context("未加载本机配置，停止同步")?;
+        for key in ["profiles", "serial_profiles", "groups", "group_colors"] {
+            if !disk.is_object()
+                || (disk.get(key).is_none()
+                    && base.get(key).is_some_and(|v| {
+                        v.as_array().is_some_and(|a| !a.is_empty())
+                            || v.as_object().is_some_and(|m| !m.is_empty())
+                    }))
+            {
+                bail!("本机连接列表不完整，停止同步");
+            }
+        }
+        // Validate the collections strictly, while keeping workspace recovery tolerant.
+        fn validate<T: serde::de::DeserializeOwned>(
+            disk: &serde_json::Value,
+            key: &str,
+        ) -> Result<()> {
+            if let Some(raw) = disk.get(key) {
+                serde_json::from_value::<T>(raw.clone())
+                    .with_context(|| format!("本机配置损坏：{key}"))?;
+            }
+            Ok(())
+        }
+        validate::<Vec<RemoteProfile>>(disk, "profiles")?;
+        validate::<Vec<SerialProfile>>(disk, "serial_profiles")?;
+        validate::<Vec<String>>(disk, "groups")?;
+        validate::<std::collections::BTreeMap<String, String>>(disk, "group_colors")?;
+        let merged = merge(base, &serde_json::to_value(self)?, disk);
+        let mut updated = Self::parse(&serde_json::to_vec(&merged)?)?;
+        updated
+            .ssh_config_profiles
+            .clone_from(&self.ssh_config_profiles);
+        updated.baseline = Some(disk.clone());
+        Ok(updated)
+    }
+
     /// Writes this window's changes over whatever is on disk now.
     ///
     /// Every window is its own process with its own copy of the settings. A
@@ -195,14 +243,17 @@ impl Settings {
             .open(path.with_extension("json.lock"))?;
         fs2::FileExt::lock_exclusive(&lock)?;
         let mine = serde_json::to_value(&*self)?;
-        let merged = match (
-            &self.baseline,
-            std::fs::read(&path)
-                .ok()
-                .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok()),
-        ) {
-            (Some(base), Some(disk)) => merge(base, &mine, &disk),
-            _ => mine.clone(),
+        let merged = match std::fs::read(&path) {
+            Ok(raw) => {
+                let disk = serde_json::from_slice(&raw).context("设置损坏，未覆盖原文件")?;
+                let base = self
+                    .baseline
+                    .as_ref()
+                    .context("设置未正常加载，未覆盖原文件")?;
+                merge(base, &mine, &disk)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => mine,
+            Err(error) => return Err(error.into()),
         };
         // Stage a complete file before replacing the previous configuration.
         // The pid keeps two windows saving at once from sharing a staging file.
@@ -233,12 +284,21 @@ pub(super) fn merge(
         return mine.clone();
     };
     let mut out = disk_map.clone();
+    // A cleared SSH option is omitted by serde. Preserve unrelated disk-only keys.
+    let omitted = ["agent", "agent_fingerprint", "synced_identity"];
+    for key in omitted {
+        if base.get(key).is_some() && !mine_map.contains_key(key) {
+            out.remove(key);
+        }
+    }
     for (key, mine_value) in mine_map {
         let base_value = base.get(key);
         if base_value == Some(mine_value) {
             // Untouched here: whatever the file has wins, including a value
             // another window wrote.
-            out.entry(key.clone()).or_insert_with(|| mine_value.clone());
+            if !omitted.contains(&key.as_str()) {
+                out.entry(key.clone()).or_insert_with(|| mine_value.clone());
+            }
             continue;
         }
         let merged = match (key.as_str(), base_value, mine_value, disk_map.get(key)) {

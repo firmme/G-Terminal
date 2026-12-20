@@ -5,6 +5,23 @@ use super::*;
 use g_terminal::LockExt;
 
 impl App {
+    /// A split can share its transport with other panes. Only release the file
+    /// window when the last live shell using that connection has gone away.
+    pub(super) fn release_disconnected_files(&mut self) {
+        let Some(files) = &self.files else { return };
+        if self.tabs.iter().flat_map(|tab| &tab.panes).any(|pane| {
+            pane.session
+                .remote
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &files.connection))
+                && pane.session.link() == SessionStatus::Live
+        }) {
+            return;
+        }
+        self.files = None;
+        self.files_open = false;
+    }
+
     pub(super) fn begin_terminal_zmodem(
         &mut self,
         upload: bool,
@@ -14,7 +31,7 @@ impl App {
     ) {
         if let Some(files) = &self.files
             && !Arc::ptr_eq(&files.connection, connection)
-            && files.transfers.iter().any(|t| t.state.locked().running)
+            && files.transfers_pending()
         {
             self.error = Some("文件窗口还有其他连接的传输任务，请完成后再试".into());
             return;
@@ -57,6 +74,7 @@ impl App {
             .tabs
             .get(self.active)
             .and_then(Tab::focused_pane)
+            .filter(|pane| pane.session.link() == SessionStatus::Live)
             .and_then(|pane| pane.session.remote.clone())
         else {
             self.error = Some("请先连接内置 SSH 会话".into());
@@ -70,7 +88,7 @@ impl App {
             if self
                 .files
                 .as_ref()
-                .is_some_and(|f| f.transfers.iter().any(|t| t.state.locked().running))
+                .is_some_and(|f| f.transfers_pending() || f.busy())
             {
                 self.error = Some("文件窗口还有传输任务，请完成或暂停后切换连接".into());
                 return false;
@@ -109,11 +127,20 @@ impl App {
         if hovering == 0 {
             return;
         }
-        let directory = self
-            .files
-            .as_ref()
-            .map(|files| files.remote_dir())
-            .unwrap_or_default();
+        let connection = self
+            .tabs
+            .get(self.active)
+            .and_then(Tab::focused_pane)
+            .filter(|pane| pane.session.link() == SessionStatus::Live)
+            .and_then(|pane| pane.session.remote.as_ref());
+        let directory = connection.map(|c| {
+            let dir = self
+                .files
+                .as_ref()
+                .filter(|files| Arc::ptr_eq(&files.connection, c))
+                .map_or_else(|| "主目录".into(), Files::remote_dir);
+            format!("{} · {dir}", c.profile.destination())
+        });
         let rect = ctx.content_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
@@ -126,10 +153,9 @@ impl App {
             egui::Stroke::new(2.0_f32, p.accent),
             egui::StrokeKind::Inside,
         );
-        let text = if directory.is_empty() {
-            format!("松开上传 {hovering} 个文件（先连接 SSH 会话）")
-        } else {
-            format!("松开上传 {hovering} 个文件到 {directory}")
+        let text = match directory {
+            Some(directory) => format!("松开上传 {hovering} 项到 {directory}"),
+            None => "请先连接 SSH 会话".into(),
         };
         painter.text(
             rect.center(),

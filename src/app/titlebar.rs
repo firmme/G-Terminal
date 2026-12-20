@@ -203,7 +203,7 @@ impl App {
                                 }
                             });
                             menu_heading(ui, "工具", p);
-                            if icons::icon_row(ui, icons::Icon::Folder, "文件与传输", None, p)
+                            if live && self.active_is_remote() && icons::icon_row(ui, icons::Icon::Folder, "文件与传输", None, p)
                                 .clicked()
                             {
                                 picked = Some(Action::Files);
@@ -219,7 +219,7 @@ impl App {
                             {
                                 picked = Some(Action::FindPortOwner(self.port_owner_default()));
                             }
-                            if icons::icon_row(ui, icons::Icon::Toolbox, "服务器工具箱", None, p)
+                            if live && self.active_is_remote() && icons::icon_row(ui, icons::Icon::Toolbox, "服务器工具箱", None, p)
                                 .clicked()
                             {
                                 picked = Some(Action::Toolbox);

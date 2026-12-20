@@ -360,3 +360,38 @@ fn two_windows_editing_same_id_keep_one_profile_and_both_changed_fields() {
     assert_eq!(merged["profiles"][0]["name"], "renamed");
     assert_eq!(merged["profiles"][0]["port"], 2222);
 }
+
+#[test]
+fn clearing_agent_settings_survives_concurrent_renames_in_either_order() {
+    let base = serde_json::json!({"profiles": [{
+        "host": "example.com", "sync_id": "saved", "agent": true, "agent_fingerprint": "old"
+    }]});
+    let mut cleared = base.clone();
+    let profile = cleared["profiles"][0].as_object_mut().unwrap();
+    profile.remove("agent");
+    profile.remove("agent_fingerprint");
+    let mut renamed = base.clone();
+    renamed["profiles"][0]["name"] = "other".into();
+    for merged in [
+        merge(&base, &cleared, &renamed),
+        merge(&base, &renamed, &cleared),
+    ] {
+        let profile = &merged["profiles"][0];
+        assert_eq!(profile["name"], "other");
+        assert!(profile.get("agent").is_none());
+        assert!(profile.get("agent_fingerprint").is_none());
+    }
+}
+
+#[test]
+fn stale_window_reads_saved_additions_before_sync_and_rejects_corrupt_lists() {
+    let mut stale = Settings::default();
+    stale.baseline = Some(serde_json::to_value(&stale).unwrap());
+    let mut disk = stale.baseline.clone().unwrap();
+    disk["profiles"] = serde_json::json!([{"host":"other.example","sync_id":"new"}]);
+    let refreshed = stale.merge_disk(&disk).unwrap();
+    let catalog = crate::sync::Catalog::from_settings(&refreshed);
+    assert!(catalog.ssh.contains_key("new"));
+    disk["profiles"] = serde_json::json!([{"port":"broken"}]);
+    assert!(stale.merge_disk(&disk).is_err());
+}

@@ -386,8 +386,11 @@ impl Native {
     fn draw(&mut self) -> Result<bool> {
         self.frames += 1;
         if self.window.is_minimized() == Some(true) || self.gpu.target.is_none() {
-            // Nothing can be drawn, so the confirmation cannot be shown either;
-            // a pending close request just goes through.
+            if self.close_requested && self.app.needs_exit_confirmation() {
+                self.window.set_minimized(false);
+                self.window.request_redraw();
+                return Ok(false);
+            }
             return Ok(self.close_requested);
         }
         // Wait for the display to take a frame *before* reading input, so

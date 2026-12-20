@@ -247,7 +247,11 @@ fn feed(terminal: &Mutex<Terminal>, traffic: &Traffic, bytes: &[u8]) -> Vec<u8> 
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        if !self.stop.swap(true, Ordering::AcqRel)
+            && let Some(connection) = &self.remote
+        {
+            connection.detach_shell();
+        }
         if let Some(killer) = &mut self.killer {
             let _ = killer.kill();
         }

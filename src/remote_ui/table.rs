@@ -59,12 +59,42 @@ pub(super) const LOCAL_HEADERS: [(&str, Option<SortColumn>); 3] =
 pub(super) struct FileSort {
     column: SortColumn,
     descending: bool,
+    visible: Option<(bool, usize, Arc<[usize]>)>,
 }
 
 impl FileSort {
     pub(super) fn select(&mut self, column: SortColumn) {
         self.descending = self.column == column && !self.descending;
         self.column = column;
+        self.invalidate();
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.visible = None;
+    }
+
+    /// Each navigation replaces the immutable listing and invalidates these indices.
+    pub(super) fn indices<T>(
+        &mut self,
+        entries: &[T],
+        show_hidden: bool,
+        hidden: impl Fn(&T) -> bool,
+        metadata: impl Fn(&T) -> (bool, u64, Option<u64>),
+    ) -> Arc<[usize]> {
+        if let Some((show, len, indices)) = &self.visible
+            && *show == show_hidden
+            && *len == entries.len()
+        {
+            return indices.clone();
+        }
+        let indices: Vec<_> = (0..entries.len())
+            .filter(|&i| show_hidden || !hidden(&entries[i]))
+            .collect();
+        let mut sorted: Vec<_> = indices.iter().collect();
+        self.apply(&mut sorted, |i| metadata(&entries[*i]));
+        let result: Arc<[usize]> = sorted.into_iter().copied().collect();
+        self.visible = Some((show_hidden, entries.len(), result.clone()));
+        result
     }
 
     /// The directory readers already supply rows in ascending name order.

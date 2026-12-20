@@ -400,7 +400,7 @@ fn pruning_keeps_the_newest_settled_entries() {
         settled_to_drop(&[1, 2, 3], 5).is_empty(),
         "nothing should be dropped under the cap"
     );
-    assert_eq!(settled_to_drop(&[1, 2, 3], 3), [] as [usize; 0]);
+    assert_eq!(settled_to_drop(&[1usize, 2, 3], 3), [] as [usize; 0]);
     // Oldest first, so the newest survive.
     assert_eq!(settled_to_drop(&[2, 5, 7, 9], 2), [2, 5]);
     assert_eq!(settled_to_drop(&[0, 1, 2, 3, 4], 1), [0, 1, 2, 3]);
@@ -767,4 +767,65 @@ fn only_web_links_are_opened() {
     ] {
         assert!(open_url(url).is_err(), "{url} should be refused");
     }
+}
+
+#[test]
+fn file_indices_reuse_the_listing_and_invalidate_on_filter_sort_or_reload() {
+    let mut sort = FileSort::default();
+    let rows = [(".hidden", 3u64), ("a", 2), ("b", 1)];
+    let visible = |sort: &mut FileSort, hidden| {
+        sort.indices(
+            &rows,
+            hidden,
+            |row| row.0.starts_with('.'),
+            |row| (false, row.1, None),
+        )
+    };
+    let first = visible(&mut sort, false);
+    assert_eq!(&*first, &[1, 2]);
+    assert!(Arc::ptr_eq(&first, &visible(&mut sort, false)));
+    sort.select(SortColumn::Size);
+    assert_eq!(&*visible(&mut sort, false), &[2, 1]);
+    let all = visible(&mut sort, true);
+    assert_eq!(&*all, &[2, 1, 0]);
+    sort.invalidate();
+    assert!(!Arc::ptr_eq(&all, &visible(&mut sort, true)));
+}
+
+#[test]
+fn remote_mode_edits_do_not_request_ownership_changes() {
+    let target = RemoteTarget {
+        path: "/srv".into(),
+        entry: remote::Entry {
+            name: "srv".into(),
+            directory: true,
+            symlink: false,
+            size: 0,
+            perms: Some(0o040755),
+            uid: Some(1000),
+            gid: Some(100),
+            mtime: None,
+        },
+    };
+    let mut edit = remote_properties(&target, String::new()).editable.unwrap();
+    assert_eq!(edit.mode, 0o755);
+    assert!(edit.owner.is_empty() && edit.group.is_empty());
+    edit.recursive = true;
+    edit.mode = 0o700;
+    assert!(edit.owner.is_empty() && edit.group.is_empty());
+}
+
+#[test]
+fn rows_keep_their_original_path_when_the_address_bar_changes() {
+    let root = scratch_dir(1).unwrap();
+    let a = root.join("a");
+    let b = root.join("b");
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    std::fs::write(a.join("same"), b"first").unwrap();
+    std::fs::write(b.join("same"), b"second").unwrap();
+    let rows = read_local(a.to_str().unwrap()).unwrap();
+    assert_eq!(rows[0].path, a.join("same"));
+    assert_ne!(rows[0].path, b.join(&rows[0].name));
+    std::fs::remove_dir_all(root).unwrap();
 }

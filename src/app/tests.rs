@@ -1447,7 +1447,7 @@ fn benchmark_ui_frames() {
 fn settle_serial(app: &mut App, ctx: &egui::Context, size: Vec2) {
     for _ in 0..400 {
         app.poll_serial_probe(ctx);
-        if app.serial_probe.is_none() {
+        if app.serial_probes.is_empty() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1672,7 +1672,7 @@ fn the_spinner_runs_only_while_a_connection_is_pending() {
     app.connect_pane(tab_id, pane_id, serial, &ctx);
     settle_serial(&mut app, &ctx, size);
     assert!(!app.connecting(), "a settled attempt must stop the spinner");
-    assert!(app.serial_probe.is_none(), "the probe must be consumed");
+    assert!(app.serial_probes.is_empty(), "the probe must be consumed");
 }
 
 /// The arrows light on a burst and settle back to idle once it stops.
@@ -2331,4 +2331,27 @@ fn pressing_a_window_edge_asks_the_platform_to_resize() {
             .any(|command| matches!(command, egui::ViewportCommand::BeginResize(_))),
         "a click in the middle started a resize: {seen:?}"
     );
+}
+
+#[test]
+fn terminal_search_wraps_both_ways_and_rechecks_new_output() {
+    let ctx = egui::Context::default();
+    let mut app = App::from_settings(&ctx, Settings::default(), None, None);
+    app.open_connecting_tab(SessionKind::Local("test".into()));
+    let screen = app.tabs[app.active].panes[0].session.terminal.clone();
+    screen.locked().process(b"first hit\r\nsecond hit\r\n");
+    app.search = "hit".into();
+    app.find(false);
+    assert_eq!(app.search_hits.len(), 2);
+    assert_eq!(app.search_index, 0);
+    app.find(true);
+    assert_eq!(app.search_index, 1);
+    app.find(false);
+    assert_eq!(app.search_index, 0);
+    screen.locked().process(b"third hit\r\n");
+    app.find(true);
+    assert_eq!(app.search_index, 2);
+    assert!(app.needs_exit_confirmation());
+    app.settings.confirm_on_exit = false;
+    assert!(!app.needs_exit_confirmation());
 }

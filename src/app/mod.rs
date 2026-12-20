@@ -39,6 +39,8 @@ pub(crate) fn accel(shortcut: &str) -> String {
 }
 
 mod cloud_sync;
+mod connection_dialogs;
+mod connections;
 mod dialogs;
 mod new_tab;
 mod notifications;
@@ -55,6 +57,7 @@ mod titlebar;
 mod transfer;
 mod updates;
 mod widgets;
+mod workspace;
 use status::*;
 use widgets::*;
 
@@ -287,7 +290,7 @@ pub struct App {
     /// Set while the 串口占用排查 window is open.
     port_owner: Option<PortOwnerWindow>,
     /// A serial connect waiting on the owner check.
-    serial_probe: Option<SerialProbe>,
+    serial_probes: Vec<SerialProbe>,
     /// Set while the server toolbox is open.
     toolbox: Option<crate::toolbox::Toolbox>,
     /// Which tab of the 连接配置 window is in front.
@@ -305,6 +308,7 @@ pub struct App {
     search_focus: bool,
     search_hits: Vec<(usize, u16)>,
     search_index: usize,
+    search_source: Option<(u64, u64)>,
     /// A short message shown in the status bar, e.g. how much was copied.
     toast: Option<(String, std::time::Instant)>,
     rates: RateMeter,
@@ -397,7 +401,7 @@ impl App {
             serial_picker: (capture_view.as_deref() == Some("serial-picker"))
                 .then(SerialPicker::new),
             port_owner: None,
-            serial_probe: None,
+            serial_probes: Vec::new(),
             toolbox: None,
             profile_kind: if capture_view.as_deref() == Some("serial") {
                 ProfileKind::Serial
@@ -417,6 +421,7 @@ impl App {
             search_focus: false,
             search_hits: vec![],
             search_index: 0,
+            search_source: None,
             toast: None,
             rates: RateMeter::default(),
             error,
@@ -527,127 +532,12 @@ impl App {
     /// Whether any session is still running or connecting, which is what the
     /// exit confirmation protects.
     fn has_live_sessions(&self) -> bool {
-        self.tabs.iter().any(|tab| {
-            tab.panes
-                .iter()
-                .any(|pane| pane.session.pending() || pane.session.link() == SessionStatus::Live)
-        })
-    }
-    /// Puts a tab on screen before its connection is attempted, so the
-    /// connection's own notices and failures have a console that clearly
-    /// belongs to this session.
-    fn open_connecting_tab(&mut self, kind: SessionKind) -> (u64, u64) {
-        self.next_id += 1;
-        let pane = Pane::new(
-            self.next_id,
-            Session::connecting(kind, self.settings.scrollback),
-        );
-        let ids = (pane.id, pane.id);
-        self.tabs.push(Tab {
-            id: pane.id,
-            panes: vec![pane],
-            focused: 0,
-            layout: PaneLayout::Leaf(0),
-            seen_output: 0,
-        });
-        self.active = self.tabs.len() - 1;
-        ids
-    }
-
-    /// A new destination can use the focused disconnected pane. Keep the tab's
-    /// identity and split tree, but start a fresh screen for the new host.
-    fn new_connection_target(&mut self, kind: SessionKind, reuse: bool) -> (u64, u64) {
-        if reuse
-            && let Some(tab) = self.tabs.get_mut(self.active)
-            && tab.panes.is_empty()
-        {
-            self.next_id += 1;
-            tab.panes.push(Pane::new(
-                self.next_id,
-                Session::connecting(kind, self.settings.scrollback),
-            ));
-            return (tab.id, self.next_id);
-        }
-        if reuse
-            && !matches!(kind, SessionKind::Local(_))
-            && let Some(tab) = self.tabs.get_mut(self.active)
-            && let Some(pane) = tab.panes.get_mut(tab.focused)
-            && !pane.session.pending()
-            && pane.session.link() != SessionStatus::Live
-            && self.login_target != Some((tab.id, pane.id))
-        {
-            let ids = (tab.id, pane.id);
-            *pane = Pane::new(pane.id, Session::connecting(kind, self.settings.scrollback));
-            tab.seen_output = tab_output(tab);
-            return ids;
-        }
-        self.open_connecting_tab(kind)
-    }
-
-    fn new_session(&mut self, kind: SessionKind, ctx: &egui::Context, reuse: bool) {
-        if let Some(key) = recent_connection_key(&kind) {
-            self.recent_profiles
-                .retain(|profile| recent_connection_key(profile).as_ref() != Some(&key));
-            self.recent_profiles.insert(0, kind.clone());
-            self.recent_profiles.truncate(8);
-            self.settings
-                .recent_connections
-                .retain(|saved| saved != &key);
-            self.settings.recent_connections.insert(0, key);
-            self.settings.recent_connections.truncate(8);
-            self.persist();
-        }
-        let (tab_id, pane_id) = self.new_connection_target(kind.clone(), reuse);
-        match kind {
-            SessionKind::Ssh(profile) | SessionKind::Sftp(profile) => {
-                self.login_target = Some((tab_id, pane_id));
-                self.announce(
-                    tab_id,
-                    pane_id,
-                    Some(&format!("{}:{}", profile.destination(), profile.port)),
-                );
-                self.login = Some(Login::new(profile, self.terminal_of(tab_id, pane_id)));
-            }
-            kind => self.connect_pane(tab_id, pane_id, kind, ctx),
-        }
-    }
-
-    fn recent_connection(&self, key: &str) -> Option<SessionKind> {
-        self.recent_profiles
-            .iter()
-            .cloned()
-            .chain(
-                self.settings
-                    .profiles
-                    .iter()
-                    .chain(&self.settings.ssh_config_profiles)
-                    .cloned()
-                    .map(SessionKind::Ssh),
-            )
-            .chain(
-                self.settings
-                    .serial_profiles
-                    .iter()
-                    .cloned()
-                    .map(SessionKind::Serial),
-            )
-            .find(|kind| recent_connection_key(kind).as_deref() == Some(key))
-            .or_else(|| quick_connect::from_recent_key(key))
-    }
-    /// States what is about to be connected to, after blank lines that keep it
-    /// apart from the previous run of output. A screen with nothing on it is
-    /// left alone, so a brand new pane does not start with empty lines.
-    fn announce(&self, tab_id: u64, pane_id: u64, target: Option<&str>) {
-        let Some(terminal) = self.terminal_of(tab_id, pane_id) else {
-            return;
-        };
-        let mut terminal = terminal.locked();
-        if !terminal.parser.screen().contents().trim().is_empty() {
-            terminal.separator();
-        }
-        if let Some(target) = target {
-            terminal.note(&format!("connect to {target}"));
-        }
+        !self.serial_probes.is_empty()
+            || self.tabs.iter().any(|tab| {
+                tab.panes.iter().any(|pane| {
+                    pane.session.pending() || pane.session.link() == SessionStatus::Live
+                })
+            })
     }
     /// Shows a short message in the status bar.
     fn notify(&mut self, text: impl Into<String>) {
@@ -655,9 +545,11 @@ impl App {
     }
     /// Whether any pane on screen is still waiting for its connection.
     fn connecting(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|t| t.panes.iter().any(|p| p.session.pending()))
+        !self.serial_probes.is_empty()
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.panes.iter().any(|p| p.session.pending()))
     }
     /// Feeds the focused pane's byte counters into the rate meter, returning
     /// whether the numbers still need frames to settle.
@@ -678,237 +570,6 @@ impl App {
         let up = pane.session.traffic.up.load(Ordering::Relaxed);
         let down = pane.session.traffic.down.load(Ordering::Relaxed);
         self.rates.sample(pane.id, up, down)
-    }
-    /// Writes a red line on a pane's screen: a cancelled or failed step.
-    fn note_error(&self, tab_id: u64, pane_id: u64, line: &str) {
-        if let Some(terminal) = self.terminal_of(tab_id, pane_id) {
-            terminal.locked().note_error(line);
-        }
-    }
-    /// Starts a session, optionally inheriting the screen of the one it
-    /// replaces so a reconnect keeps the previous output.
-    fn respawn(
-        &mut self,
-        kind: SessionKind,
-        previous: Option<Arc<Mutex<Terminal>>>,
-        ctx: &egui::Context,
-    ) -> Option<Pane> {
-        match Session::spawn_reusing(
-            kind,
-            self.settings.scrollback,
-            remote_ui::wake(ctx),
-            previous.clone(),
-        ) {
-            Ok(s) => {
-                self.next_id += 1;
-                Some(Pane::new(self.next_id, s))
-            }
-            Err(e) => {
-                let message = format!("{e:#}");
-                match &previous {
-                    // The failure belongs to the console of the pane it is
-                    // about, not to a status line shared by every session.
-                    Some(terminal) => terminal
-                        .locked()
-                        .note_error(&format!("[错误] connect failed: {message}")),
-                    None => self.error = Some(message),
-                }
-                None
-            }
-        }
-    }
-    /// Connects into a pane that already exists, writing the outcome into that
-    /// pane's own console.
-    fn connect_pane(&mut self, tab_id: u64, pane_id: u64, kind: SessionKind, ctx: &egui::Context) {
-        let previous = self.terminal_of(tab_id, pane_id);
-        let target = connect_target(&kind);
-        self.announce(tab_id, pane_id, target.as_deref());
-        // A serial port may already be held by another program: Windows refuses
-        // the second open, and macOS/Linux let it through and split the stream.
-        // The port is checked first, but on a worker — the check opens the
-        // device and on some platforms has to walk every handle in the system,
-        // and doing that here used to freeze the window with nothing on screen.
-        if matches!(kind, SessionKind::Serial(_)) && g_terminal::port_owner::SUPPORTED {
-            self.serial_probe = Some(SerialProbe::start(tab_id, pane_id, kind, previous, ctx));
-            return;
-        }
-        self.finish_connect(tab_id, pane_id, kind, previous, ctx);
-    }
-
-    /// Connects once any pre-check has cleared the pane, and leaves a retryable
-    /// pane behind when the connection fails.
-    fn finish_connect(
-        &mut self,
-        tab_id: u64,
-        pane_id: u64,
-        kind: SessionKind,
-        previous: Option<Arc<Mutex<Terminal>>>,
-        ctx: &egui::Context,
-    ) {
-        let target = connect_target(&kind);
-        match self.respawn(kind.clone(), previous, ctx) {
-            Some(pane) => {
-                if let Some((tab, index)) = self.locate(tab_id, pane_id) {
-                    self.tabs[tab].panes[index] = pane;
-                    self.tabs[tab].focused = index;
-                    // A shell starts a program rather than connecting, so there
-                    // is nothing to call connected.
-                    if target.is_some() {
-                        self.tabs[tab].panes[index].session.note("connected");
-                    }
-                    self.active = tab;
-                }
-            }
-            None => {
-                // The failure is already in the console; leave a pane that
-                // offers a retry instead of a dead one. A serial port that
-                // would not open is very often another program holding it, so
-                // the owner prompt comes up with the port already filled in.
-                if let SessionKind::Serial(profile) = &kind
-                    && self.port_owner.is_none()
-                {
-                    self.port_owner = Some(PortOwnerWindow::new(profile.port.clone(), true, ctx));
-                }
-                self.fail_pane(tab_id, pane_id, kind);
-            }
-        }
-    }
-
-    /// Replaces a pane whose connection did not happen with one that offers a
-    /// retry, keeping whatever the console already said.
-    fn fail_pane(&mut self, tab_id: u64, pane_id: u64, kind: SessionKind) {
-        if let Some((tab, index)) = self.locate(tab_id, pane_id) {
-            let terminal = self.tabs[tab].panes[index].session.terminal.clone();
-            self.tabs[tab].panes[index] = Pane::new(
-                pane_id,
-                Session::disconnected_reusing(kind, self.settings.scrollback, Some(terminal)),
-            );
-            self.tabs[tab].focused = index;
-            self.active = tab;
-        }
-    }
-
-    /// Acts on a finished serial pre-check: connects, or names the holder.
-    pub(super) fn poll_serial_probe(&mut self, ctx: &egui::Context) {
-        let Some(probe) = &self.serial_probe else {
-            return;
-        };
-        let Some(free) = probe.take() else {
-            return;
-        };
-        let probe = self.serial_probe.take().expect("just checked");
-        let (tab_id, pane_id, kind, previous) = probe.parts();
-        if free {
-            self.finish_connect(tab_id, pane_id, kind, previous, ctx);
-            return;
-        }
-        let port = match &kind {
-            SessionKind::Serial(profile) => profile.port.clone(),
-            _ => String::new(),
-        };
-        self.note_error(
-            tab_id,
-            pane_id,
-            &format!("串口 {port} 已被其它程序占用，可在弹出的窗口里查看占用者"),
-        );
-        self.port_owner = Some(PortOwnerWindow::new(port, true, ctx));
-        self.fail_pane(tab_id, pane_id, kind);
-    }
-    fn add_connection(&mut self, connection: Arc<Connection>, ctx: &egui::Context) {
-        // A reconnect reuses the pane's screen, so the output seen before the
-        // drop stays in the scrollback. `login_target` names the pane the new
-        // session is about to replace.
-        let previous = self
-            .login_target
-            .and_then(|(tab_id, pane_id)| self.terminal_of(tab_id, pane_id));
-        self.next_id += 1;
-        let pane = Pane::new(
-            self.next_id,
-            Session::from_remote(
-                connection,
-                self.settings.scrollback,
-                remote_ui::wake(ctx),
-                previous,
-            ),
-        );
-        if let Some((tab_id, pane_id)) = self.login_target.take()
-            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id)
-            && let Some(index) = t.panes.iter().position(|p| p.id == pane_id)
-        {
-            t.panes[index] = pane;
-            t.focused = index;
-            t.panes[index].session.note("connected");
-            return;
-        }
-        self.tabs.push(Tab {
-            id: pane.id,
-            panes: vec![pane],
-            focused: 0,
-            layout: PaneLayout::Leaf(0),
-            seen_output: 0,
-        });
-        self.active = self.tabs.len() - 1;
-    }
-    fn snapshot(&mut self) {
-        self.settings.workspace = self
-            .tabs
-            .iter()
-            .filter(|t| !t.panes.is_empty())
-            .map(|t| SavedTab {
-                sessions: t.panes.iter().map(|p| p.session.kind.clone()).collect(),
-                layout: t.layout.clone(),
-                focused: t.focused,
-            })
-            .collect();
-    }
-    fn persist(&mut self) {
-        // Screenshot runs are disposable UI probes, including when a dialog is
-        // exercised; they must never write the user's real settings.
-        if self.screenshot.is_some() {
-            return;
-        }
-        self.snapshot();
-        // A test must never write the real settings file. An app test that adds
-        // or removes a connection calls this, and without the guard it replaced
-        // the user's saved profiles with the test's own defaults — which is
-        // exactly how connections were lost. The guard is what keeps that from
-        // happening again, so it stays even though tests do not check the file.
-        #[cfg(not(test))]
-        {
-            if let Err(e) = self.settings.save() {
-                self.error = Some(format!("{e:#}"));
-            }
-        }
-    }
-    /// Rebuilds the saved tabs. Every pane, local included, is restored
-    /// disconnected, so no shell starts and no host is contacted until the user
-    /// asks for it.
-    fn restore(&mut self) {
-        for saved in self.settings.workspace.clone().into_iter().take(32) {
-            if saved.sessions.is_empty()
-                || saved.sessions.len() > 32
-                || !saved.layout.valid(saved.sessions.len())
-            {
-                continue;
-            }
-            let mut panes = vec![];
-            for kind in saved.sessions {
-                self.next_id += 1;
-                panes.push(Pane::new(
-                    self.next_id,
-                    Session::disconnected(kind, self.settings.scrollback),
-                ));
-            }
-            if !panes.is_empty() && saved.layout.valid(panes.len()) {
-                self.tabs.push(Tab {
-                    id: panes[0].id,
-                    focused: saved.focused.min(panes.len() - 1),
-                    panes,
-                    layout: saved.layout,
-                    seen_output: 0,
-                });
-            }
-        }
     }
     fn execute(&mut self, action: Action, ctx: &egui::Context) {
         match action {
@@ -1433,11 +1094,12 @@ impl App {
         action
     }
 
-    /// The one way out: close now, or ask first while sessions are still live
-    /// and the setting wants it. Every exit path 鈥?the titlebar button, the
-    /// platform's close request, the dialog's own button 鈥?comes through here.
+    /// All window backends use the same exit policy.
+    pub(crate) fn needs_exit_confirmation(&self) -> bool {
+        !self.exit_confirmed && self.settings.confirm_on_exit && self.has_live_sessions()
+    }
     pub(super) fn request_exit(&mut self, ctx: &egui::Context) {
-        if self.exit_confirmed || !self.settings.confirm_on_exit || !self.has_live_sessions() {
+        if !self.needs_exit_confirmation() {
             self.finish_exit(ctx);
         } else {
             self.confirm_exit = true;
@@ -1454,25 +1116,34 @@ impl App {
         self.exit_confirmed = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
-    fn find(&mut self, next: bool) {
-        if let Some(pane) = self.tabs.get(self.active).and_then(Tab::focused_pane) {
-            if !next {
-                self.search_hits = pane.session.terminal.locked().find_all(&self.search);
-                self.search_index = 0;
-            } else if !self.search_hits.is_empty() {
-                self.search_index = (self.search_index + 1) % self.search_hits.len();
-            }
-            if let Some((offset, _)) = self.search_hits.get(self.search_index) {
-                pane.session
-                    .terminal
-                    .locked()
-                    .parser
-                    .screen_mut()
-                    .set_scrollback(*offset);
-            }
+    fn find(&mut self, backwards: bool) {
+        let Some(pane) = self.tabs.get(self.active).and_then(Tab::focused_pane) else {
+            return;
+        };
+        let mut terminal = pane.session.terminal.locked();
+        let key = (pane.id, terminal.revision);
+        if self.search_source != Some(key) || self.search_hits.is_empty() {
+            self.search_hits = terminal.find_all(&self.search);
+            self.search_source = Some(key);
+            self.search_index = if backwards {
+                self.search_hits.len().saturating_sub(1)
+            } else {
+                0
+            };
+        } else if backwards {
+            self.search_index = self
+                .search_index
+                .checked_sub(1)
+                .unwrap_or(self.search_hits.len() - 1);
+        } else {
+            self.search_index = (self.search_index + 1) % self.search_hits.len();
+        }
+        if let Some(&(offset, _)) = self.search_hits.get(self.search_index) {
+            terminal.parser.screen_mut().set_scrollback(offset);
         }
     }
     pub(crate) fn render(&mut self, ctx: &egui::Context) {
+        self.release_disconnected_files();
         self.tick_cloud_sync(ctx);
         let p = self.palette;
         // While a candidate list is open the Enter belongs to the IME, not to
@@ -1492,7 +1163,7 @@ impl App {
             && !self.exit_confirmed
             && ctx.input(|i| i.viewport().close_requested())
         {
-            if self.settings.confirm_on_exit && self.has_live_sessions() {
+            if self.needs_exit_confirmation() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_exit = true;
             } else {
@@ -1545,6 +1216,7 @@ impl App {
         if let Some(action) = action {
             self.execute(action, ctx);
         }
+        self.schedule_cloud_check(ctx);
         self.error_notification(ctx, p);
         if self.screenshot.is_some()
             && std::env::var("GTERMINAL_SCREENSHOT_VIEW").as_deref() == Ok("icons")

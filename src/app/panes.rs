@@ -99,6 +99,14 @@ impl App {
                                 let console = self.terminal_of(tab_id, pane_id);
                                 self.login = Some(remote_ui::Login::new(profile, console));
                             }
+                            kind @ SessionKind::Serial(_) => {
+                                self.tabs[ti].panes[pi] = Pane::new(
+                                    pane_id,
+                                    Session::connecting(kind.clone(), self.settings.scrollback),
+                                );
+                                self.tabs[ti].focused = pi;
+                                self.connect_pane(tab_id, pane_id, kind, ctx);
+                            }
                             kind => {
                                 let previous = self.tabs[ti].panes[pi].session.terminal.clone();
                                 if let Some(pane) = self.respawn(kind, Some(previous), ctx) {
@@ -147,11 +155,17 @@ impl App {
                                         r.request_focus();
                                         self.search_focus = false;
                                     }
-                                    if r.has_focus()
+                                    if r.changed() {
+                                        self.search_hits.clear();
+                                        self.search_index = 0;
+                                        self.search_source = None;
+                                    }
+                                    if (r.has_focus() || r.lost_focus())
                                         && !editing::ime_composing(ui.ctx())
                                         && ui.input(|i| i.key_pressed(Key::Enter))
                                     {
-                                        self.find(false);
+                                        self.find(ui.input(|i| i.modifiers.shift));
+                                        r.request_focus();
                                     }
                                     r.has_focus() || r.lost_focus()
                                 });
@@ -172,11 +186,11 @@ impl App {
                                         },
                                     ),
                                 );
-                                if icons::icon_button(ui, icons::Icon::Search, p, icons::Size::Row)
-                                    .on_hover_text("查找 (Enter)")
+                                if icons::icon_button(ui, icons::Icon::ArrowUp, p, icons::Size::Row)
+                                    .on_hover_text("上一处 (Shift+Enter)")
                                     .clicked()
                                 {
-                                    self.find(false);
+                                    self.find(true);
                                 }
                                 if icons::icon_button(
                                     ui,
@@ -184,10 +198,10 @@ impl App {
                                     p,
                                     icons::Size::Row,
                                 )
-                                .on_hover_text("下一处")
+                                .on_hover_text("下一处 (Enter)")
                                 .clicked()
                                 {
-                                    self.find(true);
+                                    self.find(false);
                                 }
                                 // Esc only while typing here: in the terminal it
                                 // belongs to the running program.

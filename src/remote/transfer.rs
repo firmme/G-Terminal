@@ -48,14 +48,10 @@ pub(super) fn walk_local(root: &Path) -> Result<LocalWalk> {
 
 /// Turns a path below the source root into the matching path below the target
 /// root, in the separator the far end expects.
-pub(super) fn relative_to(root: &Path, path: &Path, remote: bool) -> Result<String> {
+pub(super) fn relative_to(root: &Path, path: &Path) -> Result<String> {
     let relative = path.strip_prefix(root).context("路径不在源根之下")?;
     let text = relative.to_string_lossy();
-    Ok(if remote {
-        text.replace('\\', "/")
-    } else {
-        text.into_owned()
-    })
+    Ok(text.replace(std::path::MAIN_SEPARATOR, "/"))
 }
 
 /// Walks a local directory and creates the matching remote directories, returning
@@ -78,7 +74,7 @@ pub async fn plan_upload(
         sftp.create_dir(remote_root).await?;
     }
     for dir in &directories {
-        let target = join_remote(remote_root, &relative_to(local_root, dir, true)?);
+        let target = join_remote(remote_root, &relative_to(local_root, dir)?);
         if !sftp.try_exists(&target).await? {
             sftp.create_dir(&target).await?;
         }
@@ -87,7 +83,7 @@ pub async fn plan_upload(
         .into_iter()
         .map(|(path, size)| {
             Ok(PlannedFile {
-                remote: join_remote(remote_root, &relative_to(local_root, &path, true)?),
+                remote: join_remote(remote_root, &relative_to(local_root, &path)?),
                 local: path,
                 size,
             })
@@ -178,8 +174,7 @@ pub(super) async fn move_one(
         done: 0,
         total: 0,
         message: String::new(),
-        finished: false,
-        running: true,
+        status: TransferStatus::Running,
     }));
     let control = TransferControl {
         pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -211,18 +206,73 @@ pub async fn fetch(connection: &Arc<Connection>, remote: &str, local: &Path) -> 
     .await
 }
 
-/// Sends an edited copy back over the remote original. This is the one transfer
-/// that is allowed to replace an existing file.
-pub async fn put(connection: &Arc<Connection>, remote: &str, local: &Path) -> Result<()> {
-    move_one(
-        connection,
-        local,
-        remote,
-        Direction::Upload,
-        true,
-        "回写文件",
-    )
-    .await
+#[derive(Debug)]
+pub struct EditConflict;
+
+impl std::fmt::Display for EditConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("远程文件已变化，已停止自动回传，请手动合并")
+    }
+}
+impl std::error::Error for EditConflict {}
+
+/// Compare the remote copy immediately before publishing an editor snapshot.
+pub async fn put(
+    connection: &Arc<Connection>,
+    remote: &str,
+    snapshot: &Path,
+    expected: [u8; 32],
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let sftp = connection.sftp("回写文件").await?;
+    let _permit = connection.transfer_gate.clone().acquire_owned().await?;
+    let cancelled = || stop.load(std::sync::atomic::Ordering::Acquire);
+    ensure!(!cancelled(), "编辑已停止");
+    let temporary = format!("{remote}.{}.edit", uuid::Uuid::new_v4());
+    use russh_sftp::protocol::OpenFlags;
+    let mut source = tokio::fs::File::open(snapshot).await?;
+    let mut initial = no_attributes();
+    initial.permissions = Some(0o600);
+    let mut dest = sftp
+        .open_with_flags_and_attributes(
+            &temporary,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            initial,
+        )
+        .await?;
+    let result = async {
+        tokio::io::copy(&mut source, &mut dest).await?;
+        dest.flush().await?;
+        dest.shutdown().await?;
+        let attrs = sftp.symlink_metadata(remote).await?;
+        ensure!(!attrs.is_symlink(), "不能自动覆盖符号链接");
+        let mut current = sftp.open(remote).await?;
+        let mut hash = Sha256::new();
+        let mut chunk = vec![0; 65536];
+        loop {
+            let n = current.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&chunk[..n]);
+        }
+        let actual: [u8; 32] = hash.finalize().into();
+        drop(current);
+        if actual != expected {
+            return Err(EditConflict.into());
+        }
+        if let Some(mode) = attrs.permissions {
+            set_permissions(&sftp, &temporary, mode & 0o777).await?;
+        }
+        ensure!(!cancelled(), "编辑已停止");
+        commit_upload(&sftp, &temporary, remote, true).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = sftp.remove_file(&temporary).await;
+    }
+    result
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -230,13 +280,35 @@ pub enum Direction {
     Upload,
     Download,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferStatus {
+    Queued,
+    Running,
+    Paused,
+    Failed,
+    Completed,
+    Cancelled,
+    Skipped,
+}
+
+impl TransferStatus {
+    pub fn finished(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Skipped)
+    }
+    pub fn retryable(self) -> bool {
+        matches!(self, Self::Paused | Self::Failed)
+    }
+    pub fn pending(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TransferState {
     pub done: u64,
     pub total: u64,
     pub message: String,
-    pub finished: bool,
-    pub running: bool,
+    pub status: TransferStatus,
 }
 pub struct Transfer {
     pub local: PathBuf,
@@ -247,9 +319,6 @@ pub struct Transfer {
     /// Set by the queue's cancel button. Unlike `pause`, a cancelled transfer ends
     /// for good: it will not offer to resume.
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
-    /// Set once this entry holds the transfer slot, so the queue can tell apart
-    /// "running" from "queued behind something else".
-    pub active: Arc<std::sync::atomic::AtomicBool>,
     /// Raised when the entry settles, so the destination pane is refreshed exactly
     /// once per finish rather than on every repaint.
     pub settled: Arc<std::sync::atomic::AtomicBool>,
@@ -267,8 +336,6 @@ pub struct Transfer {
     /// Set when the user chose 跳过, so the queue marks the entry done instead of
     /// offering to resume something that was deliberately left alone.
     skipped: Arc<std::sync::atomic::AtomicBool>,
-    /// Replace an existing target without asking, as the edit round-trip does.
-    pub(super) overwrite: bool,
     pub connection: Arc<Connection>,
     batch_size: usize,
     pub(super) conflicts: mpsc::UnboundedSender<Conflict>,
@@ -340,8 +407,6 @@ pub struct TransferSpec {
     pub batch: u64,
     pub batch_size: usize,
     pub policy: Arc<Mutex<BatchPolicy>>,
-    /// Replace an existing target silently. Only the edit round-trip sets this.
-    pub overwrite: bool,
 }
 
 /// What a running transfer should do at each checkpoint.
@@ -349,8 +414,7 @@ pub(super) struct TransferControl {
     pub(super) pause: Arc<std::sync::atomic::AtomicBool>,
     pub(super) cancel: Arc<std::sync::atomic::AtomicBool>,
     pub(super) skipped: Arc<std::sync::atomic::AtomicBool>,
-    /// Allow replacing an existing target. Normal transfers ask first; the edit
-    /// round-trip needs a silent replace, since every save overwrites the same file.
+    /// An explicit overwrite policy for one-off copies.
     pub(super) overwrite: bool,
     pub(super) policy: Arc<Mutex<BatchPolicy>>,
     pub(super) conflicts: mpsc::UnboundedSender<Conflict>,
@@ -372,9 +436,8 @@ impl Transfer {
         connection: Arc<Connection>,
         spec: TransferSpec,
         conflicts: mpsc::UnboundedSender<Conflict>,
-        wake: Wake,
     ) -> Self {
-        let transfer = Self {
+        Self {
             local: spec.local,
             remote: spec.remote,
             direction: spec.direction,
@@ -383,102 +446,114 @@ impl Transfer {
                 done: 0,
                 total: 0,
                 message: "排队中".into(),
-                finished: false,
-                running: false,
+                status: TransferStatus::Queued,
             })),
             pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             settled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             settled_at: Arc::new(Mutex::new(None)),
             skipped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             planned: spec.planned,
             batch: spec.batch,
             policy: spec.policy,
-            overwrite: spec.overwrite,
             batch_size: spec.batch_size,
             conflicts,
-        };
-        transfer.start(wake);
-        transfer
+        }
     }
     /// Stops the transfer for good. Partial data stays on disk, so re-queuing the
     /// same file still offers to resume — cancelling discards the queue entry, not
     /// the bytes already moved.
     pub fn cancel(&self) {
-        self.cancel
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-    pub fn start(&self, wake: Wake) {
-        if self.state.locked().running {
+        use std::sync::atomic::Ordering;
+        let mut state = self.state.locked();
+        if state.status.finished() {
             return;
         }
+        self.cancel.store(true, Ordering::Release);
+        if state.status != TransferStatus::Running {
+            state.status = TransferStatus::Cancelled;
+            state.message = "已取消".into();
+            *self.settled_at.locked() = Some(std::time::Instant::now());
+            self.settled.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn retry(&self) {
+        let mut state = self.state.locked();
+        if state.status.retryable() {
+            state.status = TransferStatus::Queued;
+            state.message = "排队中".into();
+            *self.settled_at.locked() = None;
+        }
+    }
+    pub async fn run(&self, wake: &Wake) {
         use std::sync::atomic::Ordering;
-        self.pause.store(false, Ordering::Release);
-        self.cancel.store(false, Ordering::Release);
-        self.skipped.store(false, Ordering::Release);
-        self.active.store(false, Ordering::Release);
-        self.state.locked().running = true;
+        {
+            let mut state = self.state.locked();
+            if state.status != TransferStatus::Queued {
+                return;
+            }
+            self.pause.store(false, Ordering::Release);
+            self.skipped.store(false, Ordering::Release);
+            state.status = TransferStatus::Running;
+        }
+        wake();
         let control = TransferControl {
             pause: self.pause.clone(),
             cancel: self.cancel.clone(),
             skipped: self.skipped.clone(),
-            overwrite: self.overwrite,
+            overwrite: false,
             policy: self.policy.clone(),
             conflicts: self.conflicts.clone(),
             batch_size: self.batch_size,
             batch: self.batch,
         };
-        let active = self.active.clone();
-        let settled = self.settled.clone();
-        let settled_at = self.settled_at.clone();
-        let (connection, local, remote, direction, state) = (
-            self.connection.clone(),
-            self.local.clone(),
-            self.remote.clone(),
-            self.direction,
-            self.state.clone(),
-        );
-        runtime().spawn(async move {
-            let result = async {
-                // Resolve SFTP before taking the transfer slot. The lazy handshake
-                // can wait out its timeout, and a queued transfer must not spend
-                // that time holding the one permit.
-                let sftp = connection.sftp("传输文件").await?;
-                let _permit = connection.transfer_gate.clone().acquire_owned().await?;
-                // Past the gate means this is the one actually moving.
-                active.store(true, Ordering::Release);
-                transfer_file(&sftp, &local, &remote, direction, &state, &control, &wake).await
+        let result = async {
+            let sftp = self.connection.sftp("传输文件").await?;
+            let _permit = self.connection.transfer_gate.acquire().await?;
+            control.checkpoint()?;
+            transfer_file(
+                &sftp,
+                &self.local,
+                &self.remote,
+                self.direction,
+                &self.state,
+                &control,
+                wake,
+            )
+            .await
+        }
+        .await;
+        let cancelled = control.cancel.load(Ordering::Acquire);
+        let skipped = control.skipped.load(Ordering::Acquire);
+        let mut s = self.state.locked();
+        match result {
+            Ok(()) => {
+                s.status = TransferStatus::Completed;
+                s.message = "完成".into();
             }
-            .await;
-            let cancelled = control.cancel.load(Ordering::Acquire);
-            let skipped = control.skipped.load(Ordering::Acquire);
-            active.store(false, Ordering::Release);
-            let mut s = state.locked();
-            s.running = false;
-            match result {
-                Ok(()) => {
-                    s.finished = true;
-                    s.message = "完成".into();
-                }
-                // A cancelled or skipped entry is done, not resumable: the queue
-                // row must not offer 继续 for something the user just settled.
-                Err(_) if cancelled => {
-                    s.finished = true;
-                    s.message = "已取消".into();
-                }
-                Err(_) if skipped => {
-                    s.finished = true;
-                    s.message = "已跳过".into();
-                }
-                Err(e) => {
-                    s.message = format!("{e:#}");
-                }
+            // A cancelled or skipped entry is done, not resumable: the queue
+            // row must not offer 继续 for something the user just settled.
+            Err(_) if cancelled => {
+                s.status = TransferStatus::Cancelled;
+                s.message = "已取消".into();
             }
-            drop(s);
-            *settled_at.locked() = Some(std::time::Instant::now());
-            settled.store(true, Ordering::Release);
-            wake();
-        });
+            Err(_) if skipped => {
+                s.status = TransferStatus::Skipped;
+                s.message = "已跳过".into();
+            }
+            Err(e) => {
+                s.status = if control.pause.load(Ordering::Acquire) {
+                    TransferStatus::Paused
+                } else {
+                    TransferStatus::Failed
+                };
+                s.message = format!("{e:#}");
+            }
+        }
+        *self.settled_at.locked() = Some(std::time::Instant::now());
+        self.settled.store(true, Ordering::Release);
+        drop(s);
+        wake();
     }
 }

@@ -52,7 +52,7 @@ impl Files {
                     crate::icons::Size::Button.button().x * 2.0 + ui.spacing().item_spacing.x * 2.0;
                 let room = ui.available_width();
                 let shortcuts = room - icons >= MIN_FIELD_WIDTH;
-                let edit = editing::field_with(ui, &mut self.local_path, |edit| {
+                let edit = editing::field_with(ui, &mut self.local_draft, |edit| {
                     edit.desired_width(if shortcuts { room - icons } else { room })
                 });
                 if shortcuts {
@@ -86,7 +86,7 @@ impl Files {
                         && !editing::ime_composing(ui.ctx())
                         && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
-                    *next = Some(self.local_path.clone());
+                    *next = Some(self.local_draft.clone());
                 }
             });
         });
@@ -100,11 +100,6 @@ impl Files {
         }
         let width = ui.available_width().max(MIN_TABLE_WIDTH);
         let height = list_height(ui);
-        let mut visible: Vec<_> = local
-            .entries
-            .iter()
-            .filter(|entry| self.show_hidden || !entry.name.starts_with('.'))
-            .collect();
         egui::ScrollArea::horizontal()
             .id_salt("local-files")
             .auto_shrink([false, false])
@@ -119,14 +114,18 @@ impl Files {
                     width,
                     &mut self.local_sort,
                 );
-                self.local_sort.apply(&mut visible, |entry| {
-                    (entry.directory, entry.size, entry.mtime)
-                });
+                let visible = self.local_sort.indices(
+                    &local.entries,
+                    self.show_hidden,
+                    |entry| entry.name.starts_with('.'),
+                    |entry| (entry.directory, entry.size, entry.mtime),
+                );
                 file_rows(height, changed)
                     .id_salt("local-file-rows")
                     .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
-                        for entry in visible[range].iter().copied() {
-                            let path = PathBuf::from(&self.local_path).join(&entry.name);
+                        for &i in &visible[range] {
+                            let entry = &local.entries[i];
+                            let path = entry.path.clone();
                             let executable =
                                 !entry.symlink && entry.perms.is_some_and(|m| m & 0o111 != 0);
                             let mut cells = vec![
@@ -181,9 +180,11 @@ impl Files {
                             let (r, _) = table_row(ui, &cells, &LOCAL_COLUMNS, selected, width);
                             if r.secondary_clicked() {
                                 self.selected_local = Some(path.clone());
+                                self.selection_side = Some(Side::Local);
                             }
                             if r.clicked() {
                                 self.selected_local = Some(path.clone());
+                                self.selection_side = Some(Side::Local);
                             }
                             if r.double_clicked() {
                                 if entry.directory {
@@ -208,11 +209,7 @@ impl Files {
                                             MenuAction::EditLocal(path.clone()),
                                         ),
                                         separator(),
-                                        menu_item(
-                                            "上传 →",
-                                            !entry.directory,
-                                            MenuAction::Upload(path.clone()),
-                                        ),
+                                        menu_item("上传 →", true, MenuAction::Upload(path.clone())),
                                         separator(),
                                         menu_item(
                                             "重命名",
@@ -260,7 +257,7 @@ impl Files {
                 state.entries.clone(),
             )
         };
-        if self.remote_home.is_none() && !loading && !path.is_empty() {
+        if self.remote_home.is_none() && error.is_none() && !loading && !path.is_empty() {
             self.remote_home = Some(path.clone());
         }
         ui.horizontal(|ui| {
@@ -301,15 +298,20 @@ impl Files {
                         *next = Some(parent_path(&path));
                     }
                 }
-                if !loading && !path.is_empty() && !edit.has_focus() {
-                    self.remote_path.clone_from(&path);
-                }
                 if refresh.clicked()
                     || (edit.lost_focus()
                         && !editing::ime_composing(ui.ctx())
                         && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
                     *next = Some(self.remote_path.clone());
+                } else if !loading
+                    && error.is_none()
+                    && !path.is_empty()
+                    && !edit.has_focus()
+                    && self.remote_path == self.remote_requested
+                {
+                    self.remote_path.clone_from(&path);
+                    self.remote_requested.clone_from(&path);
                 }
             });
         });
@@ -321,10 +323,6 @@ impl Files {
         }
         let width = ui.available_width().max(MIN_TABLE_WIDTH);
         let height = list_height(ui);
-        let mut visible: Vec<_> = entries
-            .iter()
-            .filter(|entry| self.show_hidden || !entry.name.starts_with('.'))
-            .collect();
         egui::ScrollArea::horizontal()
             .id_salt("remote-files")
             .auto_shrink([false, false])
@@ -339,13 +337,17 @@ impl Files {
                     width,
                     &mut self.remote_sort,
                 );
-                self.remote_sort.apply(&mut visible, |entry| {
-                    (entry.directory, entry.size, entry.mtime.map(u64::from))
-                });
+                let visible = self.remote_sort.indices(
+                    &entries,
+                    self.show_hidden,
+                    |entry| entry.name.starts_with('.'),
+                    |entry| (entry.directory, entry.size, entry.mtime.map(u64::from)),
+                );
                 file_rows(height, changed)
                     .id_salt("remote-file-rows")
                     .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
-                        for entry in visible[range].iter().copied() {
+                        for &i in &visible[range] {
+                            let entry = &entries[i];
                             let executable = entry.perms.is_some_and(|m| m & 0o111 != 0);
                             let cells = [
                                 Cell {
@@ -403,10 +405,11 @@ impl Files {
                             let (r, _) = table_row(ui, &cells, &REMOTE_COLUMNS, selected, width);
                             if r.secondary_clicked() {
                                 self.selected_remote = Some(entry.clone());
+                                self.selection_side = Some(Side::Remote);
                             }
                             if r.clicked() {
                                 self.selected_remote = Some(entry.clone());
-                                self.name = entry.name.clone();
+                                self.selection_side = Some(Side::Remote);
                             }
                             if r.double_clicked() {
                                 if entry.directory {
@@ -430,7 +433,7 @@ impl Files {
                                     vec![
                                         menu_item("打开", file, MenuAction::OpenRemote(target())),
                                         menu_item("编辑", file, MenuAction::EditRemote(target())),
-                                        menu_item("← 下载", file, MenuAction::Download(target())),
+                                        menu_item("← 下载", true, MenuAction::Download(target())),
                                         separator(),
                                         menu_item(
                                             "重命名",

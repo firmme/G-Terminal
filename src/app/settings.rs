@@ -170,21 +170,14 @@ impl App {
         ui.add_space(10.0);
         mark(ui, 1);
         crate::dialog::group_title(ui, SECTIONS[1].1, p);
-        crate::dialog::setting_row(
-            ui,
-            Icon::History,
-            "历史行数",
-            Some("每个终端保留的回滚行数"),
-            p,
-            |ui| {
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.settings.scrollback, 100..=50_000)
-                            .logarithmic(true),
-                    )
-                    .changed();
-            },
-        );
+        crate::dialog::setting_row(ui, Icon::History, "历史行数", None, p, |ui| {
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut self.settings.scrollback, 100..=50_000)
+                        .logarithmic(true),
+                )
+                .changed();
+        });
         crate::dialog::setting_row(
             ui,
             Icon::Copy,
@@ -196,29 +189,22 @@ impl App {
                     crate::dialog::switch(ui, &mut self.settings.copy_on_select, p).changed();
             },
         );
-        crate::dialog::setting_row(
-            ui,
-            Icon::Search,
-            "搜索选中文字",
-            Some("终端右键「搜索」使用的搜索引擎"),
-            p,
-            |ui| {
-                egui::ComboBox::from_id_salt("search-engine")
-                    .width(110.0)
-                    .selected_text(search_engine_label(&self.settings.search_engine))
-                    .show_ui(ui, |ui| {
-                        for (key, label, _) in SEARCH_ENGINES {
-                            changed |= ui
-                                .selectable_value(
-                                    &mut self.settings.search_engine,
-                                    key.to_string(),
-                                    label,
-                                )
-                                .changed();
-                        }
-                    });
-            },
-        );
+        crate::dialog::setting_row(ui, Icon::Search, "搜索选中文字", None, p, |ui| {
+            egui::ComboBox::from_id_salt("search-engine")
+                .width(110.0)
+                .selected_text(search_engine_label(&self.settings.search_engine))
+                .show_ui(ui, |ui| {
+                    for (key, label, _) in SEARCH_ENGINES {
+                        changed |= ui
+                            .selectable_value(
+                                &mut self.settings.search_engine,
+                                key.to_string(),
+                                label,
+                            )
+                            .changed();
+                    }
+                });
+        });
 
         ui.add_space(10.0);
         mark(ui, 2);
@@ -258,23 +244,16 @@ impl App {
                     });
             },
         );
-        crate::dialog::setting_row(
-            ui,
-            Icon::Key,
-            "SSH 密钥",
-            Some("管理本机 SSH Agent 中已加载的密钥"),
-            p,
-            |ui| {
-                if ui.button("管理密钥…").clicked() {
-                    self.ssh_keys.open(&ctx);
-                }
-            },
-        );
+        crate::dialog::setting_row(ui, Icon::Key, "SSH 密钥", None, p, |ui| {
+            if ui.button("管理密钥…").clicked() {
+                self.ssh_keys.open(&ctx);
+            }
+        });
         crate::dialog::setting_row(
             ui,
             Icon::Serial,
-            "串口后台断开",
-            Some("标签在后台或窗口失焦超过设定时间后断开串口；切回时重新计时"),
+            "后台断开串口",
+            Some("切回标签后重新计时"),
             p,
             |ui| {
                 changed |= crate::dialog::switch(
@@ -299,16 +278,9 @@ impl App {
         ui.add_space(10.0);
         mark(ui, 3);
         crate::dialog::group_title(ui, SECTIONS[3].1, p);
-        crate::dialog::setting_row(
-            ui,
-            Icon::Folder,
-            "隐藏点文件",
-            Some("文件窗口默认不显示以 . 开头的文件"),
-            p,
-            |ui| {
-                changed |= crate::dialog::switch(ui, &mut self.settings.hide_dotfiles, p).changed();
-            },
-        );
+        crate::dialog::setting_row(ui, Icon::Folder, "隐藏点文件", None, p, |ui| {
+            changed |= crate::dialog::switch(ui, &mut self.settings.hide_dotfiles, p).changed();
+        });
         ui.add_space(10.0);
         mark(ui, 4);
         crate::dialog::group_title(ui, SECTIONS[4].1, p);

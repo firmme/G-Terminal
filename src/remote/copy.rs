@@ -393,6 +393,7 @@ pub(super) async fn transfer_file(
     destination.shutdown().await?;
     drop(destination);
     drop(source);
+    control.checkpoint()?;
     match direction {
         Direction::Upload => {
             commit_upload(sftp, &partial_remote, remote, decided.replacing).await?;

@@ -10,6 +10,7 @@ impl Session {
         wake: crate::remote::Wake,
         previous: Option<Arc<Mutex<Terminal>>>,
     ) -> Self {
+        connection.attach_shell();
         let terminal = Self::screen(previous, 30, 100, scrollback);
         let status = Arc::new(Mutex::new(Status::default()));
         let traffic = Arc::new(Traffic::default());
@@ -84,6 +85,10 @@ impl Session {
                 }
                 Ok(())
             }.await;
+            let deliberate = stopped.swap(true, Ordering::AcqRel);
+            if !deliberate {
+                connection_task.detach_shell();
+            }
             state.locked().eof = true;
             match result {
                 Err(e) => report_end(&state, &out, format!("{e:#}")),
@@ -93,7 +98,7 @@ impl Session {
                         .exit_code
                         .is_some();
                     if !finished {
-                        if stopped.load(Ordering::Acquire) {
+                        if deliberate {
                             // A deliberate disconnect closes the channel itself
                             // (see the tick above), so a missing exit status is
                             // expected here — reporting it would put a bogus

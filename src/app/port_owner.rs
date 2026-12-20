@@ -35,58 +35,45 @@ struct OwnerState {
     failed: Vec<u32>,
 }
 
-/// A serial connect waiting on the owner check. Windows refuses a second open
-/// of a held port and Unix lets it through and splits the stream, so the check
-/// runs before connecting — off the UI thread, because it opens the device and
-/// may have to walk every handle in the system.
+/// Both probing and the driver open can block. Return the finished session to its pane.
 pub(super) struct SerialProbe {
-    tab: u64,
-    pane: u64,
-    kind: SessionKind,
-    previous: Option<Arc<Mutex<Terminal>>>,
-    result: Arc<Mutex<Option<bool>>>,
+    pub tab: u64,
+    pub pane: u64,
+    pub profile: SerialProfile,
+    pub result: std::sync::mpsc::Receiver<Result<Session, String>>,
 }
 
 impl SerialProbe {
     pub(super) fn start(
         tab: u64,
         pane: u64,
-        kind: SessionKind,
+        profile: SerialProfile,
         previous: Option<Arc<Mutex<Terminal>>>,
+        scrollback: usize,
         ctx: &egui::Context,
     ) -> Self {
-        let port = match &kind {
-            SessionKind::Serial(profile) => profile.port.clone(),
-            _ => String::new(),
-        };
-        let result = Arc::new(Mutex::new(None));
-        let slot = result.clone();
+        let (send, result) = std::sync::mpsc::channel();
         let wake = remote_ui::wake(ctx);
+        let mut requested = profile.clone();
         std::thread::spawn(move || {
-            // A check that failed to run must not block the connect; the open
-            // itself then reports whatever is actually wrong.
-            let free = g_terminal::port_owner::port_is_free(&port).unwrap_or(true);
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(free);
-            }
+            let opened = (|| -> anyhow::Result<Session> {
+                requested.port = serial::resolve(&requested.port)?;
+                if g_terminal::port_owner::SUPPORTED
+                    && !g_terminal::port_owner::port_is_free(&requested.port).unwrap_or(true)
+                {
+                    anyhow::bail!("串口 {} 已被其它程序占用", requested.port);
+                }
+                Session::from_serial(requested, scrollback, wake.clone(), previous)
+            })();
+            let _ = send.send(opened.map_err(|e| format!("{e:#}")));
             wake();
         });
         Self {
             tab,
             pane,
-            kind,
-            previous,
+            profile,
             result,
         }
-    }
-
-    /// The answer, once the worker has one.
-    pub(super) fn take(&self) -> Option<bool> {
-        self.result.lock().ok().and_then(|guard| *guard)
-    }
-
-    pub(super) fn parts(self) -> (u64, u64, SessionKind, Option<Arc<Mutex<Terminal>>>) {
-        (self.tab, self.pane, self.kind, self.previous)
     }
 }
 

@@ -113,33 +113,40 @@ impl Session {
         let control_terminal = terminal.clone();
         let control_traffic = traffic.clone();
         let writer_port = port.clone();
+        let writer_status = status.clone();
+        let writer_wake = wake.clone();
         let control = thread::spawn(move || {
-            // Bytes the device has not accepted yet. A serial write can time
-            // out (Windows reports os error 121) when its buffer is full, which
-            // is normal under flow control; what was accepted is dropped from
-            // the front so retrying can never send a byte twice, and the rest
-            // waits for the next tick.
-            let mut pending: Vec<u8> = Vec::new();
+            // Keep a single packet in flight. The bounded input channel provides backpressure.
+            let mut pending = Vec::new();
+            let mut sent = 0;
             while !control_stop.load(Ordering::Acquire) {
                 if !pending.is_empty() {
-                    match writer_port.write(&pending) {
-                        Ok(0) => {}
+                    match writer_port.write(&pending[sent..]) {
+                        Ok(0) => thread::sleep(Duration::from_millis(20)),
                         Ok(n) => {
                             control_traffic.add_up(n);
-                            pending.drain(..n);
+                            sent += n;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                         Err(e) => {
-                            // A real failure, not a full buffer. The reader
-                            // reports the disconnect; the queue is dropped so
-                            // the failure cannot spin forever.
-                            serial_log!("写入失败，丢弃 {} 字节: {e}", pending.len());
-                            pending.clear();
+                            report_end(
+                                &writer_status,
+                                &control_terminal,
+                                format!("串口写入失败：{e}"),
+                            );
+                            control_stop.store(true, Ordering::Release);
+                            writer_wake();
+                            break;
                         }
                     }
+                    if sent < pending.len() {
+                        continue;
+                    }
+                    pending.clear();
+                    sent = 0;
                 }
                 match receiver.recv_timeout(Duration::from_millis(20)) {
-                    Ok(Control::Write(bytes)) => pending.extend_from_slice(&bytes),
+                    Ok(Control::Write(bytes)) => pending = bytes,
                     // The device has no size, but the terminal still has to
                     // follow the pane. No ZMODEM channel is ever opened here.
                     Ok(Control::Resize(size)) => {

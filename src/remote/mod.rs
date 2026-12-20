@@ -32,8 +32,9 @@ pub use ops::{
 };
 use transfer::*;
 pub use transfer::{
-    BatchPolicy, Conflict, ConflictChoice, Direction, PlannedFile, Transfer, TransferSpec,
-    TransferState, create_dir, fetch, plan_download, plan_upload, put, rename,
+    BatchPolicy, Conflict, ConflictChoice, Direction, EditConflict, PlannedFile, Transfer,
+    TransferSpec, TransferState, TransferStatus, create_dir, fetch, plan_download, plan_upload,
+    put, rename,
 };
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -120,8 +121,7 @@ impl client::Handler for Client {
 pub struct Connection {
     pub handle: Arc<client::Handle<Client>>,
     pub profile: RemoteProfile,
-    /// Opened on first use. A server without SFTP costs nothing at connect time,
-    /// and caching the outcome keeps a failure from being re-probed on every call.
+    shells: std::sync::atomic::AtomicUsize,
     sftp: tokio::sync::OnceCell<Option<Arc<russh_sftp::client::SftpSession>>>,
     pub forwarding: Arc<Mutex<Vec<String>>>,
     pub transfer_gate: Arc<Semaphore>,
@@ -311,6 +311,7 @@ async fn connect_inner(
     let connection = Arc::new(Connection {
         handle: Arc::new(handle),
         profile,
+        shells: std::sync::atomic::AtomicUsize::new(0),
         sftp: tokio::sync::OnceCell::new(),
         forwarding: Arc::new(Mutex::new(vec![])),
         transfer_gate: Arc::new(Semaphore::new(1)),
@@ -322,29 +323,47 @@ async fn connect_inner(
 }
 
 impl Connection {
-    /// Opens the SFTP subsystem. A missing or slow subsystem must not kill an
-    /// authenticated session, so every failure collapses to `None`.
-    async fn open_sftp(&self) -> Option<Arc<russh_sftp::client::SftpSession>> {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            let channel = self.handle.channel_open_session().await.ok()?;
-            channel.request_subsystem(true, "sftp").await.ok()?;
-            russh_sftp::client::SftpSession::new(channel.into_stream())
-                .await
-                .ok()
-                .map(Arc::new)
-        })
-        .await
-        .ok()
-        .flatten()
+    pub(crate) fn attach_shell(&self) {
+        self.shells
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 
-    /// The SFTP session, opened on first use. `action` names the operation for
-    /// the error shown when the server has no SFTP subsystem.
-    pub async fn sftp(&self, action: &str) -> Result<Arc<russh_sftp::client::SftpSession>> {
-        match self.sftp.get_or_init(|| self.open_sftp()).await {
-            Some(sftp) => Ok(sftp.clone()),
-            None => bail!("服务器未提供 SFTP 子系统，无法{action}；ZMODEM 传输仍可用"),
+    pub(crate) fn detach_shell(&self) {
+        if self
+            .shells
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.stop_forwards();
         }
+    }
+
+    /// Cache an explicit refusal, but let the next request retry a transport failure.
+    async fn open_sftp(&self) -> Result<Option<Arc<russh_sftp::client::SftpSession>>> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut channel = self.handle.channel_open_session().await?;
+            channel.request_subsystem(true, "sftp").await?;
+            loop {
+                match channel.wait().await {
+                    Some(russh::ChannelMsg::Success) => break,
+                    Some(russh::ChannelMsg::Failure) => return Ok(None),
+                    Some(russh::ChannelMsg::Close) | None => bail!("SFTP 通道已关闭"),
+                    _ => {}
+                }
+            }
+            let sftp = russh_sftp::client::SftpSession::new(channel.into_stream()).await?;
+            Ok(Some(Arc::new(sftp)))
+        })
+        .await
+        .context("SFTP 连接超时，请刷新重试")?
+    }
+
+    pub async fn sftp(&self, action: &str) -> Result<Arc<russh_sftp::client::SftpSession>> {
+        self.sftp
+            .get_or_try_init(|| self.open_sftp())
+            .await?
+            .clone()
+            .with_context(|| format!("服务器拒绝 SFTP，无法{action}"))
     }
 
     async fn start_forwards(self: &Arc<Self>, wake: Wake) {

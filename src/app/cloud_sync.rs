@@ -25,7 +25,6 @@ pub(super) struct CloudSync {
     observed: Option<Catalog>,
     dirty_at: Option<Instant>,
     failures: u32,
-    inspect_at: Instant,
     login_pending: bool,
     focused: bool,
     background_round: u32,
@@ -44,7 +43,6 @@ impl Default for CloudSync {
             observed: None,
             dirty_at: None,
             failures: 0,
-            inspect_at: Instant::now(),
             login_pending: false,
             focused: true,
             background_round: 0,
@@ -257,12 +255,12 @@ impl App {
             return;
         }
         sync::ensure_ids(&mut self.settings);
-        let input = Catalog::from_settings(&self.settings);
+        let input = self.settings.clone();
         self.cloud_sync.last_started = Some(Instant::now());
         self.cloud_sync.dirty_at = None;
-        self.cloud_sync.observed = Some(input.clone());
+        self.cloud_sync.observed = Some(Catalog::from_settings(&input));
         self.cloud_sync.spawn(ctx, "正在同步连接列表…", move |_| {
-            sync::synchronise(input, preference).map(Completion::Sync)
+            sync::synchronise(&input, preference).map(Completion::Sync)
         });
     }
 
@@ -339,25 +337,7 @@ impl App {
         {
             return;
         }
-        // Serialising every connection on every terminal frame would make a
-        // large saved list affect typing/render latency. Inspect at most once/s.
-        if Instant::now() < self.cloud_sync.inspect_at {
-            ctx.request_repaint_after(
-                self.cloud_sync
-                    .inspect_at
-                    .saturating_duration_since(Instant::now()),
-            );
-            return;
-        }
-        self.cloud_sync.inspect_at = Instant::now() + Duration::from_secs(1);
-        sync::ensure_ids(&mut self.settings);
-        let current = Catalog::from_settings(&self.settings);
-        if self.cloud_sync.observed.as_ref() != Some(&current) {
-            self.cloud_sync.observed = Some(current);
-            self.cloud_sync.dirty_at = Some(Instant::now());
-        }
-        let initial =
-            self.cloud_sync.observed.is_some() && self.cloud_sync.next_check <= Instant::now();
+        let initial = self.cloud_sync.next_check <= Instant::now();
         let changed = self
             .cloud_sync
             .dirty_at
@@ -370,14 +350,55 @@ impl App {
         {
             self.start_cloud_sync(ctx, Preference::Ask);
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    pub(super) fn schedule_cloud_check(&self, ctx: &egui::Context) {
+        // Called after actions have persisted any edits made during this frame.
+        if self.screenshot.is_none()
+            && !cfg!(test)
+            && self.settings.onedrive_enabled
+            && self.settings.onedrive_auto_sync
+            && self.cloud_sync.receiver.is_none()
+            && !self.cloud_sync.conflict
+            && sync::client_id().is_some()
+        {
+            let now = Instant::now();
+            let mut due = self.cloud_sync.next_check;
+            if !self.cloud_sync.failed
+                && let Some(dirty) = self.cloud_sync.dirty_at
+            {
+                due = due.min(dirty + Duration::from_secs(2));
+            }
+            if let Some(last) = self.cloud_sync.last_started {
+                due = due.max(last + Duration::from_secs(30));
+            }
+            ctx.request_repaint_after(
+                due.saturating_duration_since(now)
+                    .max(Duration::from_secs(1)),
+            );
+        }
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn observe_saved_connections(&mut self) {
+        if self.settings.onedrive_enabled {
+            let current = Catalog::from_settings(&self.settings);
+            if self.cloud_sync.observed.as_ref() != Some(&current) {
+                self.cloud_sync.observed = Some(current);
+                self.cloud_sync.dirty_at = Some(Instant::now());
+            }
+        }
     }
 
     fn apply_cloud_sync(&mut self, outcome: sync::Outcome) -> Result<(), String> {
         sync::ensure_ids(&mut self.settings);
         // Changes made while the network worker ran stay local and are uploaded
         // on the next pass; unrelated remote changes are still applied now.
-        let current = Catalog::from_settings(&self.settings);
+        let mut updated = self
+            .settings
+            .refreshed_for_sync()
+            .map_err(|e| e.to_string())?;
+        let current = Catalog::from_settings(&updated);
         let rebased = Catalog::merge(&outcome.input, &current, &outcome.merged, Preference::Local)
             .map_err(|error| error.to_string())?;
         let ssh_edit = self
@@ -388,16 +409,12 @@ impl App {
             .editing_serial
             .and_then(|i| self.settings.serial_profiles.get(i))
             .map(|p| p.sync_id.clone());
-        #[cfg(not(test))]
-        let before = self.settings.clone();
         rebased
-            .apply(&mut self.settings)
+            .apply(&mut updated)
             .map_err(|error| error.to_string())?;
         #[cfg(not(test))]
-        self.settings.save().map_err(|error| {
-            self.settings = before;
-            error.to_string()
-        })?;
+        updated.save().map_err(|e| e.to_string())?;
+        self.settings = updated;
         if let Some(id) = ssh_edit {
             self.editing_profile = self.settings.profiles.iter().position(|p| p.sync_id == id);
             if self.editing_profile.is_none() {
@@ -419,8 +436,9 @@ impl App {
         self.cloud_sync.failed = false;
         self.cloud_sync.conflict = false;
         self.cloud_sync.failures = 0;
-        self.cloud_sync.observed = Some(rebased.clone());
-        self.cloud_sync.dirty_at = (rebased != outcome.merged).then(Instant::now);
+        let actual = Catalog::from_settings(&self.settings);
+        self.cloud_sync.dirty_at = (actual != outcome.merged).then(Instant::now);
+        self.cloud_sync.observed = Some(actual);
         self.cloud_sync.next_check = Instant::now() + self.cloud_sync.periodic_interval();
         if !self.cloud_sync.focused {
             self.cloud_sync.background_round = self.cloud_sync.background_round.saturating_add(1);

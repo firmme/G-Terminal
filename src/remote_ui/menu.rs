@@ -95,13 +95,8 @@ pub(super) fn direction_mark(ui: &mut egui::Ui, direction: Direction, p: Palette
 
 /// The settled queue entries to drop, oldest first. Split from the queue itself so
 /// it can be checked without a live connection to build a `Files` around.
-pub(super) fn settled_to_drop(settled: &[usize], keep: usize) -> &[usize] {
+pub(super) fn settled_to_drop<T>(settled: &[T], keep: usize) -> &[T] {
     &settled[..settled.len().saturating_sub(keep)]
-}
-
-/// Every entry of a batch moves the same way, so the first one speaks for all.
-pub(super) fn batch_direction(members: &[&Transfer]) -> Direction {
-    members.first().map_or(Direction::Upload, |t| t.direction)
 }
 
 /// One file's queue row: name, progress, and whatever control applies right now.
@@ -142,7 +137,7 @@ pub(super) fn transfer_row(
             p,
         ));
         use crate::icons::{Icon, Size, icon_button};
-        if s.running
+        if s.status == TransferStatus::Running
             && icon_button(ui, Icon::Pause, p, Size::Row)
                 .on_hover_text("暂停")
                 .clicked()
@@ -151,28 +146,92 @@ pub(super) fn transfer_row(
                 .pause
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        if s.running
+        if !s.status.finished()
             && icon_button(ui, Icon::Close, p, Size::Row)
                 .on_hover_text("取消")
                 .clicked()
         {
             transfer.cancel();
         }
-        if !s.running
-            && !s.finished
+        if s.status.retryable()
             && icon_button(ui, Icon::Play, p, Size::Row)
                 .on_hover_text("继续")
                 .clicked()
         {
-            transfer.start(wake(ctx));
+            transfer.retry();
+            ctx.request_repaint();
         }
     });
 }
 
 impl Files {
+    fn selected_target(&self) -> Option<RemoteTarget> {
+        let entry = self.selected_remote.clone()?;
+        Some(RemoteTarget {
+            path: self.remote_child(&entry.name),
+            entry,
+        })
+    }
+
+    pub(super) fn file_toolbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    self.selected_local.is_some() && self.remote_ready(),
+                    egui::Button::new("上传 →"),
+                )
+                .clicked()
+                && let Some(path) = self.selected_local.clone()
+            {
+                self.dispatch(MenuAction::Upload(path), ctx);
+            }
+            if ui
+                .add_enabled(
+                    self.selected_remote.is_some() && self.local_ready(),
+                    egui::Button::new("← 下载"),
+                )
+                .clicked()
+                && let Some(target) = self.selected_target()
+            {
+                self.dispatch(MenuAction::Download(target), ctx);
+            }
+            if ui
+                .add_enabled(
+                    self.remote_ready() && !self.busy(),
+                    egui::Button::new("新建远程目录"),
+                )
+                .clicked()
+            {
+                self.renaming = Some(Rename {
+                    name: String::new(),
+                    target: NameTarget::NewDirectory(self.remote_dir()),
+                });
+            }
+        });
+        if !self.has_modal_dialog()
+            && !self.busy()
+            && !ctx.wants_keyboard_input()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+        {
+            let action = match self.selection_side {
+                Some(Side::Local) => self.selected_local.clone().map(MenuAction::RenameLocal),
+                Some(Side::Remote) => self.selected_target().map(MenuAction::RenameRemote),
+                None => None,
+            };
+            if let Some(action) = action {
+                self.dispatch(action, ctx);
+            }
+        }
+    }
+
     /// Applies a context-menu choice. Runs outside the row loops, where `&mut self`
     /// is free of the borrows the panes hold.
     pub(super) fn dispatch(&mut self, action: MenuAction, ctx: &egui::Context) {
+        if self.busy() || self.has_modal_dialog() {
+            self.error = Some("请先完成当前操作".into());
+            return;
+        }
         match action {
             MenuAction::OpenLocal(path) => self.report(reveal(&path)),
             MenuAction::EditLocal(path) => self.report(edit_with(&path)),
@@ -195,56 +254,31 @@ impl Files {
             MenuAction::RenameLocal(path) => {
                 self.renaming = Some(Rename {
                     name: file_name_of(&path),
-                    local: Some(path),
-                    remote: None,
+                    target: NameTarget::Local(path),
                 });
             }
             MenuAction::RenameRemote(target) => {
                 self.renaming = Some(Rename {
                     name: target.entry.name.clone(),
-                    local: None,
-                    remote: Some(target),
+                    target: NameTarget::Remote(target),
                 });
             }
             MenuAction::DeleteLocal(path) => {
-                if path.is_dir() && !dir_is_empty_locally(&path) {
-                    self.confirm = Some(Confirm {
-                        message: format!(
-                            "目录 {} 非空，将连同其中所有内容一并删除。",
-                            file_name_of(&path)
-                        ),
-                        action: ConfirmAction::DeleteLocal(path),
-                    });
-                } else {
-                    self.delete_local(path);
-                }
+                self.confirm = Some(Confirm {
+                    message: format!("将本机项目移至回收站？\n{}", path.display()),
+                    action: ConfirmAction::DeleteLocal(path),
+                });
             }
             MenuAction::DeleteRemote(target) => {
-                if !target.entry.directory {
-                    let loaded = self.simple_operation();
-                    spawn_delete_remote(self.connection.clone(), target, loaded, ctx);
+                let what = if target.entry.directory {
+                    "目录及所有内容"
                 } else {
-                    // Whether a directory is empty decides whether this needs
-                    // confirming, and only the server can say.
-                    let slot = self.simple_operation();
-                    let connection = self.connection.clone();
-                    let probe = target.clone();
-                    let wake = wake(ctx);
-                    remote::runtime().spawn(async move {
-                        let result = async {
-                            let sftp = connection.sftp("检查目录").await?;
-                            remote::directory_is_empty(&sftp, &probe.path).await
-                        }
-                        .await;
-                        *slot.locked() = Some(match result {
-                            Ok(true) => Ok(String::new()),
-                            Ok(false) => Ok("非空".into()),
-                            Err(e) => Err(format!("{e:#}")),
-                        });
-                        wake();
-                    });
-                    self.deleting = Some(target);
-                }
+                    "文件"
+                };
+                self.confirm = Some(Confirm {
+                    message: format!("永久删除远程{what}？\n{}", target.path),
+                    action: ConfirmAction::DeleteRemote(target),
+                });
             }
             MenuAction::CopyPath(text) => {
                 ctx.copy_text(text);

@@ -239,7 +239,7 @@ pub fn resolve(requested: &str) -> Result<String> {
 
 /// How long the UI is willing to wait for a port to open before giving up.
 /// `CreateFile` on a busy or half-dead device can block for a long time in the
-/// driver, and the caller runs on the UI thread.
+/// driver, even on the background connection worker.
 pub const OPEN_TIMEOUT: Duration = Duration::from_millis(2000);
 
 /// Opens a port in raw 8N1 mode. A port held by another program fails here,
