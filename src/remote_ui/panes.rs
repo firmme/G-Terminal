@@ -48,26 +48,16 @@ impl Files {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let refresh =
                     crate::icons::icon_label_button(ui, crate::icons::Icon::Refresh, "刷新", p);
-                let icons =
-                    crate::icons::Size::Button.button().x * 2.0 + ui.spacing().item_spacing.x * 2.0;
-                let room = ui.available_width();
-                let shortcuts = room - icons >= MIN_FIELD_WIDTH;
+                let (field_width, quick, up) =
+                    path_bar_width(ui.available_width(), ui.spacing().item_spacing.x);
                 let edit = editing::field_with(ui, &mut self.local_draft, |edit| {
-                    edit.desired_width(if shortcuts { room - icons } else { room })
+                    edit.desired_width(field_width)
                 });
-                if shortcuts {
-                    if crate::icons::icon_button(
-                        ui,
-                        crate::icons::Icon::Home,
-                        p,
-                        crate::icons::Size::Button,
-                    )
-                    .on_hover_text("主目录")
-                    .clicked()
-                    {
-                        *next = Some(self.local_home.display().to_string());
-                    }
-                    if crate::icons::icon_button(
+                if quick {
+                    places_button(ui, p, &self.local_places, &self.local_path, next, false);
+                }
+                if up
+                    && crate::icons::icon_button(
                         ui,
                         crate::icons::Icon::FolderUp,
                         p,
@@ -75,11 +65,10 @@ impl Files {
                     )
                     .on_hover_text("上一级")
                     .clicked()
-                    {
-                        *next = PathBuf::from(&self.local_path)
-                            .parent()
-                            .map(|p| p.display().to_string());
-                    }
+                {
+                    *next = PathBuf::from(&self.local_path)
+                        .parent()
+                        .map(|p| p.display().to_string());
                 }
                 if refresh.clicked()
                     || (edit.lost_focus()
@@ -120,6 +109,19 @@ impl Files {
                     |entry| entry.name.starts_with('.'),
                     |entry| (entry.directory, entry.size, entry.mtime),
                 );
+                if !local.loading
+                    && local.error.is_none()
+                    && self.selection_side == Some(Side::Local)
+                    && !self.has_modal_dialog()
+                    && !ui.ctx().wants_keyboard_input()
+                    && !egui::Popup::is_any_open(ui.ctx())
+                    && ui
+                        .ctx()
+                        .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+                {
+                    self.selected_local
+                        .all(visible.iter().map(|&i| local.entries[i].path.clone()));
+                }
                 file_rows(height, changed)
                     .id_salt("local-file-rows")
                     .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
@@ -176,17 +178,25 @@ impl Files {
                                 icon: None,
                                 link: false,
                             });
-                            let selected = self.selected_local.as_ref() == Some(&path);
+                            let selected = self.selected_local.contains(&path);
                             let (r, _) = table_row(ui, &cells, &LOCAL_COLUMNS, selected, width);
                             if r.secondary_clicked() {
-                                self.selected_local = Some(path.clone());
+                                self.selected_local.context(path.clone());
                                 self.selection_side = Some(Side::Local);
                             }
                             if r.clicked() {
-                                self.selected_local = Some(path.clone());
+                                let m = ui.input(|i| i.modifiers);
+                                self.selected_local.click(
+                                    path.clone(),
+                                    m.command,
+                                    m.shift,
+                                    visible.iter().map(|&i| local.entries[i].path.clone()),
+                                );
                                 self.selection_side = Some(Side::Local);
                             }
-                            if r.double_clicked() {
+                            if r.double_clicked()
+                                && !ui.input(|i| i.modifiers.command || i.modifiers.shift)
+                            {
                                 if entry.directory {
                                     *next = Some(path.display().to_string());
                                 } else {
@@ -194,6 +204,37 @@ impl Files {
                                 }
                             }
                             r.context_menu(|ui| {
+                                if self.selected_local.len() > 1 {
+                                    let paths: Vec<_> = visible
+                                        .iter()
+                                        .map(|&i| &local.entries[i].path)
+                                        .filter(|p| self.selected_local.contains(p))
+                                        .cloned()
+                                        .collect();
+                                    let copied = paths
+                                        .iter()
+                                        .map(|p| p.display().to_string())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    context_menu(
+                                        ui,
+                                        menu,
+                                        vec![
+                                            menu_item(
+                                                "批量上传 →",
+                                                self.remote_ready(),
+                                                MenuAction::UploadMany(paths),
+                                            ),
+                                            menu_item(
+                                                "复制路径",
+                                                true,
+                                                MenuAction::CopyPath(copied),
+                                            ),
+                                        ],
+                                        p,
+                                    );
+                                    return;
+                                }
                                 context_menu(
                                     ui,
                                     menu,
@@ -257,36 +298,52 @@ impl Files {
                 state.entries.clone(),
             )
         };
-        if self.remote_home.is_none() && error.is_none() && !loading && !path.is_empty() {
-            self.remote_home = Some(path.clone());
-        }
+        let places = {
+            let home = self.remote_home_listing.locked();
+            let root = self
+                .remote_root_listing
+                .as_ref()
+                .map(|state| state.locked());
+            let ready = |state: &remote::DirectoryState| {
+                !state.loading && state.error.is_none() && !state.path.is_empty()
+            };
+            remote_places(
+                ready(&home).then_some((home.path.as_str(), home.entries.as_ref())),
+                root.as_ref()
+                    .filter(|state| ready(state))
+                    .map(|state| (state.path.as_str(), state.entries.as_ref())),
+            )
+        };
+        let places_loading = self
+            .remote_root_listing
+            .as_ref()
+            .is_some_and(|state| state.locked().loading)
+            || self.remote_home_listing.locked().loading;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let refresh =
                     crate::icons::icon_label_button(ui, crate::icons::Icon::Refresh, "刷新", p);
-                let icons =
-                    crate::icons::Size::Button.button().x * 2.0 + ui.spacing().item_spacing.x * 2.0;
-                let room = ui.available_width();
-                let shortcuts = room - icons >= MIN_FIELD_WIDTH;
+                let (field_width, quick, up) =
+                    path_bar_width(ui.available_width(), ui.spacing().item_spacing.x);
                 let edit = editing::field_with(ui, &mut self.remote_path, |edit| {
-                    edit.desired_width(if shortcuts { room - icons } else { room })
+                    edit.desired_width(field_width)
                 });
                 focus.request(ui, &edit);
-                let home = self.remote_home.clone();
-                if shortcuts {
-                    let home_button = crate::icons::icon_button(
-                        ui,
-                        crate::icons::Icon::Home,
-                        p,
-                        crate::icons::Size::Button,
-                    )
-                    .on_hover_text("主目录");
-                    if let Some(home) = home
-                        && home_button.clicked()
-                    {
-                        *next = Some(home);
-                    }
-                    if crate::icons::icon_button(
+                if quick
+                    && places_button(ui, p, &places, &path, next, places_loading).clicked()
+                    && self
+                        .remote_root_listing
+                        .as_ref()
+                        .is_none_or(|state| state.locked().error.is_some())
+                {
+                    self.remote_root_listing = Some(remote::list_directory(
+                        self.connection.clone(),
+                        "/".into(),
+                        self.wake.clone(),
+                    ));
+                }
+                if up
+                    && crate::icons::icon_button(
                         ui,
                         crate::icons::Icon::FolderUp,
                         p,
@@ -294,9 +351,8 @@ impl Files {
                     )
                     .on_hover_text("上一级")
                     .clicked()
-                    {
-                        *next = Some(parent_path(&path));
-                    }
+                {
+                    *next = Some(parent_path(&path));
                 }
                 if refresh.clicked()
                     || (edit.lost_focus()
@@ -343,6 +399,19 @@ impl Files {
                     |entry| entry.name.starts_with('.'),
                     |entry| (entry.directory, entry.size, entry.mtime.map(u64::from)),
                 );
+                if !loading
+                    && error.is_none()
+                    && self.selection_side == Some(Side::Remote)
+                    && !self.has_modal_dialog()
+                    && !ui.ctx().wants_keyboard_input()
+                    && !egui::Popup::is_any_open(ui.ctx())
+                    && ui
+                        .ctx()
+                        .input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+                {
+                    self.selected_remote
+                        .all(visible.iter().map(|&i| entries[i].name.clone()));
+                }
                 file_rows(height, changed)
                     .id_salt("remote-file-rows")
                     .show_rows(ui, ROW_HEIGHT, visible.len(), |ui, range| {
@@ -398,20 +467,25 @@ impl Files {
                                     link: false,
                                 },
                             ];
-                            let selected = self
-                                .selected_remote
-                                .as_ref()
-                                .is_some_and(|e| e.name == entry.name);
+                            let selected = self.selected_remote.contains(&entry.name);
                             let (r, _) = table_row(ui, &cells, &REMOTE_COLUMNS, selected, width);
                             if r.secondary_clicked() {
-                                self.selected_remote = Some(entry.clone());
+                                self.selected_remote.context(entry.name.clone());
                                 self.selection_side = Some(Side::Remote);
                             }
                             if r.clicked() {
-                                self.selected_remote = Some(entry.clone());
+                                let m = ui.input(|i| i.modifiers);
+                                self.selected_remote.click(
+                                    entry.name.clone(),
+                                    m.command,
+                                    m.shift,
+                                    visible.iter().map(|&i| entries[i].name.clone()),
+                                );
                                 self.selection_side = Some(Side::Remote);
                             }
-                            if r.double_clicked() {
+                            if r.double_clicked()
+                                && !ui.input(|i| i.modifiers.command || i.modifiers.shift)
+                            {
                                 if entry.directory {
                                     *next = Some(join_path(&path, &entry.name));
                                 } else {
@@ -426,6 +500,40 @@ impl Files {
                                     entry: entry.clone(),
                                     path: join_path(&path, &entry.name),
                                 };
+                                if self.selected_remote.len() > 1 {
+                                    let targets: Vec<_> = visible
+                                        .iter()
+                                        .map(|&i| &entries[i])
+                                        .filter(|e| self.selected_remote.contains(&e.name))
+                                        .map(|e| RemoteTarget {
+                                            entry: e.clone(),
+                                            path: join_path(&path, &e.name),
+                                        })
+                                        .collect();
+                                    let copied = targets
+                                        .iter()
+                                        .map(|t| t.path.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    context_menu(
+                                        ui,
+                                        menu,
+                                        vec![
+                                            menu_item(
+                                                "← 批量下载",
+                                                self.local_ready(),
+                                                MenuAction::DownloadMany(targets),
+                                            ),
+                                            menu_item(
+                                                "复制路径",
+                                                true,
+                                                MenuAction::CopyPath(copied),
+                                            ),
+                                        ],
+                                        p,
+                                    );
+                                    return;
+                                }
                                 let file = !entry.directory;
                                 context_menu(
                                     ui,

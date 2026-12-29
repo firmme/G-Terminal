@@ -538,22 +538,13 @@ fn the_address_bar_stays_inside_its_pane() {
                             "刷新",
                             palette,
                         );
-                        let icons = crate::icons::Size::Button.button().x * 2.0
-                            + ui.spacing().item_spacing.x * 2.0;
-                        let room = ui.available_width();
-                        // Same rule as the panes: the shortcuts go before the
-                        // field is allowed to overflow.
-                        let shortcuts = room - icons >= MIN_FIELD_WIDTH;
-                        editing::field_with(ui, &mut path, |edit| {
-                            edit.desired_width(if shortcuts { room - icons } else { room })
-                        });
-                        if shortcuts {
-                            crate::icons::icon_button(
-                                ui,
-                                crate::icons::Icon::Home,
-                                palette,
-                                crate::icons::Size::Button,
-                            );
+                        let (field, quick, up) =
+                            path_bar_width(ui.available_width(), ui.spacing().item_spacing.x);
+                        editing::field_with(ui, &mut path, |edit| edit.desired_width(field));
+                        if quick {
+                            places_button(ui, palette, &[], &path, &mut None, false);
+                        }
+                        if up {
                             crate::icons::icon_button(
                                 ui,
                                 crate::icons::Icon::FolderUp,

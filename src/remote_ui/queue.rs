@@ -3,11 +3,29 @@ use super::*;
 
 impl Files {
     pub(super) fn show_queue(&self, ui: &mut egui::Ui, ctx: &egui::Context, p: Palette) {
-        if !self.pending_batches.is_empty() {
-            ui.label(format!("正在扫描 {} 个目录", self.pending_batches.len()));
-        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("传输队列").strong());
+            let pending = self
+                .transfers
+                .iter()
+                .filter(|t| t.state.locked().status.pending())
+                .count();
+            if self.transfers.is_empty() && self.pending_batches.is_empty() {
+                ui.label(hint("暂无任务", p));
+            } else {
+                ui.label(hint(
+                    &format!("待处理 {pending} · 共 {} 个文件", self.transfers.len()),
+                    p,
+                ));
+            }
+            if !self.pending_batches.is_empty() {
+                ui.label(hint(
+                    &format!("正在扫描 {} 个目录", self.pending_batches.len()),
+                    p,
+                ));
+            }
+        });
         if !self.transfers.is_empty() {
-            ui.label("传输队列");
             let mut groups = std::collections::HashMap::<u64, Vec<&Transfer>>::new();
             for transfer in &self.transfers {
                 groups.entry(transfer.batch).or_default().push(transfer);

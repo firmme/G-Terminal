@@ -29,7 +29,7 @@ brew install --cask firmme/tap/g-terminal
 
 1. **打开会话**：点左上角 **G** 菜单，选择本地终端、SSH 或串口。Windows 可选 PowerShell、CMD、WSL；串口可选择或手填端口，也可用 `auto`。
 2. **管理连接**：将常用 SSH 或串口连接保存到侧栏，按项目分组并设置标签色。右键标签可复制会话或分屏。SSH 支持本机 Agent、密码、私钥、单级跳板机和本地端口转发；服务器指纹变化时会拒绝连接。
-3. **传输文件**：在 SSH 会话中打开「文件与传输」，本地和远程目录并排查看。支持 SFTP、拖放上传、断点续传；终端也支持 ZMODEM 收发。
+3. **传输文件**：在 SSH 会话中打开「文件与传输」，本地和远程目录并排查看。路径栏下拉可切换常用目录；Ctrl（macOS 为 Command）多选、Shift 连选、Ctrl/Command+A 全选，支持批量上传/下载、递归目录、传输队列、拖放上传和断点续传；终端也支持 ZMODEM 收发。
 4. **跨设备同步**：在「偏好设置 → 连接列表同步 · OneDrive」登录个人 Microsoft 账号，即可同步连接与分组。不上传密码或私钥文件；服务器地址和用户名会写入云端配置，未做额外的客户端加密。详见 [OneDrive 接入与同步范围](docs/onedrive-sync.md)。
 
 **用 SSH Agent 保管密钥**：在「偏好设置 → SSH 密钥」查看或管理本机 Agent，在连接里选择 Agent 认证。该模式只通过 Agent 签名：找不到 Agent 或指定密钥时会提示，不会回退读取私钥文件或使用密码。首次迁移时，请先保留离线加密备份，并验证 Agent 登录后再移走原文件。Windows 使用当前占用系统 Agent 入口的实现（OpenSSH 或 1Password，无法同时启用）；macOS 可在本机选择默认 Agent 或 1Password。1Password 的私钥请在 1Password 内管理。

@@ -176,7 +176,7 @@ impl Files {
             }
         };
         if files.is_empty() {
-            self.notice = Some(format!("{} 里没有文件", pending.name));
+            self.notice = Some(format!("{} 目录已创建（无文件）", pending.name));
             return;
         }
         let mut queued: std::collections::HashSet<_> = self

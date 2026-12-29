@@ -28,7 +28,9 @@ mod local;
 mod login;
 mod menu;
 mod panes;
+mod places;
 mod queue;
+mod selection;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -38,6 +40,8 @@ pub(crate) use local::open_url;
 use local::*;
 pub use login::Login;
 use menu::*;
+use places::*;
+use selection::*;
 use table::*;
 
 /// Where a background operation leaves its final message.
@@ -199,7 +203,7 @@ enum NameTarget {
     NewDirectory(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     Local,
     Remote,
@@ -243,6 +247,8 @@ enum MenuAction {
     EditRemote(RemoteTarget),
     Upload(PathBuf),
     Download(RemoteTarget),
+    UploadMany(Vec<PathBuf>),
+    DownloadMany(Vec<RemoteTarget>),
     RenameLocal(PathBuf),
     RenameRemote(RemoteTarget),
     DeleteLocal(PathBuf),
@@ -259,12 +265,12 @@ pub struct Files {
     remote_requested: String,
     local_path: String,
     local_draft: String,
-    /// Where the pane-level home buttons jump to.
-    local_home: PathBuf,
-    /// Captured from the first listing, which resolves `.` to the server's home.
-    remote_home: Option<String>,
-    selected_local: Option<PathBuf>,
-    selected_remote: Option<remote::Entry>,
+    local_places: Vec<Place>,
+    /// Keep the actual initial home result even if the user navigates early.
+    remote_home_listing: Arc<Mutex<remote::DirectoryState>>,
+    remote_root_listing: Option<Arc<Mutex<remote::DirectoryState>>>,
+    selected_local: FileSelection<PathBuf>,
+    selected_remote: FileSelection<String>,
     local_sort: FileSort,
     remote_sort: FileSort,
     /// The local listing, filled on a worker thread.
@@ -337,17 +343,19 @@ impl Files {
             .map(|d| d.display().to_string())
             .unwrap_or_else(|| ".".into());
         let (conflicts, conflict_rx) = tokio::sync::mpsc::unbounded_channel();
+        let directory = remote::list_directory(connection.clone(), ".".into(), wake(ctx));
         let mut this = Self {
-            directory: remote::list_directory(connection.clone(), ".".into(), wake(ctx)),
+            directory: directory.clone(),
             connection,
             remote_path: ".".into(),
             remote_requested: ".".into(),
             local_draft: local_path.clone(),
             local_path,
-            local_home: home.unwrap_or_else(|| PathBuf::from(".")),
-            remote_home: None,
-            selected_local: None,
-            selected_remote: None,
+            local_places: local_places(dirs.as_ref()),
+            remote_home_listing: directory,
+            remote_root_listing: None,
+            selected_local: FileSelection::default(),
+            selected_remote: FileSelection::default(),
             local_sort: FileSort::default(),
             remote_sort: FileSort::default(),
             local: Arc::new(Mutex::new(LocalState::default())),
@@ -437,7 +445,7 @@ impl Files {
         self.local = state.clone();
         let wake = self.wake.clone();
         self.local_sort.invalidate();
-        self.selected_local = None;
+        self.selected_local.clear();
         remote::runtime().spawn_blocking(move || {
             let result = read_local(&path);
             let mut state = state.locked();
@@ -459,7 +467,7 @@ impl Files {
         self.remote_requested = path.clone();
         self.directory = remote::list_directory(self.connection.clone(), path, wake(ctx));
         self.remote_sort.invalidate();
-        self.selected_remote = None;
+        self.selected_remote.clear();
     }
 
     fn reload_remote(&mut self, ctx: &egui::Context) {
@@ -635,7 +643,10 @@ impl Files {
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("SFTP").color(p.accent));
-                ui.checkbox(&mut self.show_hidden, "显示隐藏文件");
+                if ui.checkbox(&mut self.show_hidden, "显示隐藏文件").changed() {
+                    self.selected_local.clear();
+                    self.selected_remote.clear();
+                }
             });
             let mut local_next = None;
             let mut remote_next = None;
