@@ -270,6 +270,8 @@ impl SerialPicker {
 }
 
 pub struct App {
+    #[cfg(windows)]
+    native_caption: Option<crate::native_caption::Caption>,
     cloud_sync: cloud_sync::CloudSync,
     settings: Settings,
     palette: Palette,
@@ -344,7 +346,33 @@ pub struct App {
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<std::path::PathBuf>) -> Self {
-        Self::new_context(&cc.egui_ctx, screenshot)
+        #[allow(unused_mut)]
+        let mut app = Self::new_context(&cc.egui_ctx, screenshot);
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = cc.window_handle()
+                && let RawWindowHandle::Win32(handle) = handle.as_raw()
+            {
+                app.install_caption(
+                    windows::Win32::Foundation::HWND(handle.hwnd.get() as _),
+                    &cc.egui_ctx,
+                );
+            }
+        }
+        app
+    }
+    #[cfg(windows)]
+    pub(crate) fn install_caption(
+        &mut self,
+        hwnd: windows::Win32::Foundation::HWND,
+        ctx: &egui::Context,
+    ) {
+        self.native_caption = crate::native_caption::Caption::new(hwnd, ctx);
+    }
+    #[cfg(windows)]
+    pub(crate) fn native_moving(&self) -> bool {
+        self.native_caption.as_ref().is_some_and(|c| c.moving())
     }
     pub(crate) fn new_context(ctx: &egui::Context, screenshot: Option<std::path::PathBuf>) -> Self {
         let demo = screenshot.is_some()
@@ -430,6 +458,8 @@ impl App {
             files: None,
             files_open: false,
             split_chooser: None,
+            #[cfg(windows)]
+            native_caption: None,
             screenshot,
             screenshot_delay: std::time::Duration::from_secs(
                 std::env::var("GTERMINAL_SCREENSHOT_DELAY_SECONDS")

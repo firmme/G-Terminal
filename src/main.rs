@@ -6,6 +6,8 @@ mod dialog;
 mod editing;
 mod icons;
 #[cfg(windows)]
+mod native_caption;
+#[cfg(windows)]
 mod native_dx11;
 mod remote_ui;
 mod shaping;

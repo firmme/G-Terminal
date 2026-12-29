@@ -183,7 +183,13 @@ impl ApplicationHandler<Event> for Runner {
                     self.fail(event_loop, error);
                 }
             }
-            WindowEvent::Moved(_) => native.repair_geometry(),
+            WindowEvent::Moved(_) => {
+                if native.app.native_moving() {
+                    self.geometry_recheck = Some(Instant::now() + GEOMETRY_SETTLE_DELAY);
+                } else {
+                    native.repair_geometry();
+                }
+            }
             WindowEvent::ScaleFactorChanged { .. }
             | WindowEvent::Focused(true)
             | WindowEvent::Occluded(false) => {
@@ -206,7 +212,11 @@ impl ApplicationHandler<Event> for Runner {
         if self.geometry_recheck.is_some_and(|at| at <= now) {
             self.geometry_recheck = None;
             if let Some(native) = &self.native {
-                native.repair_geometry();
+                if native.app.native_moving() {
+                    self.geometry_recheck = Some(now + GEOMETRY_SETTLE_DELAY);
+                } else {
+                    native.repair_geometry();
+                }
             }
         }
         if self.repaint.is_some_and(|at| at <= now) {
@@ -369,7 +379,12 @@ impl Native {
             let delay = request.delay.min(Duration::from_secs(24 * 3600));
             let _ = proxy.send_event(Event::Repaint(Instant::now() + delay));
         });
-        let app = crate::app::App::new_context(&ctx, screenshot);
+        let mut app = crate::app::App::new_context(&ctx, screenshot);
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            app.install_caption(HWND(handle.hwnd.get() as _), &ctx);
+        }
         let mut info = egui::ViewportInfo::default();
         egui_winit::update_viewport_info(&mut info, &ctx, &window, true);
         Ok(Self {
@@ -395,7 +410,14 @@ impl Native {
         }
         // Wait for the display to take a frame *before* reading input, so
         // what is drawn is the freshest pointer and key state there is.
-        self.gpu.wait_for_frame();
+        let moving = self.app.native_moving();
+        if moving && !self.gpu.frame_ready() {
+            self.ctx.request_repaint_after(Duration::from_millis(16));
+            return Ok(false);
+        }
+        if !moving {
+            self.gpu.wait_for_frame();
+        }
         egui_winit::update_viewport_info(&mut self.info, &self.ctx, &self.window, false);
         // The close request rides in as a viewport event, which is where
         // `ViewportInfo::close_requested` looks for it.
@@ -451,7 +473,16 @@ impl Native {
         }
         // Screenshot must copy the rendered buffer before flip-discard Present.
         unsafe {
-            self.gpu.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            if moving {
+                let result = self.gpu.swap.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+                if result == DXGI_ERROR_WAS_STILL_DRAWING {
+                    self.ctx.request_repaint_after(Duration::from_millis(16));
+                } else {
+                    result.ok()?;
+                }
+            } else {
+                self.gpu.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            }
         }
         // Close wins; a request the app cancelled keeps the window open.
         Ok(close || (self.close_requested && !cancelled))
@@ -618,6 +649,10 @@ impl Gpu {
 
     /// Blocks until the swap chain can take a frame, at most a few frames'
     /// time so a stalled display never freezes input handling.
+    fn frame_ready(&self) -> bool {
+        self.waitable
+            .is_none_or(|h| unsafe { WaitForSingleObjectEx(h, 0, false).0 == 0 })
+    }
     fn wait_for_frame(&self) {
         if let Some(waitable) = self.waitable {
             // SAFETY: the handle is owned by this Gpu and closed only on drop.

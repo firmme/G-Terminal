@@ -48,6 +48,10 @@ impl App {
 
     pub(super) fn topbar(&mut self, ctx: &egui::Context, action: &mut Option<Action>) {
         let p = self.palette;
+        #[cfg(windows)]
+        if let Some(caption) = &self.native_caption {
+            caption.region(None, ctx.pixels_per_point());
+        }
         egui::TopBottomPanel::top("topbar")
             .frame(
                 egui::Frame::new()
@@ -631,6 +635,17 @@ impl App {
                                 egui::Pos2::new(cursor.x, ui.max_rect().top()),
                                 egui::Pos2::new(buttons_left, ui.max_rect().bottom()),
                             );
+                            #[cfg(windows)]
+                            let native = self.native_caption.as_ref().filter(|_| {
+                                !egui::Popup::is_any_open(ctx)
+                                    && ctx.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+                                    && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+                            });
+                            #[cfg(windows)]
+                            if let Some(caption) = native {
+                                // Keep the top resize grip and controls out of the hit-test area.
+                                caption.region(Some(drag_rect.intersect(ctx.content_rect().shrink(5.0))), ctx.pixels_per_point());
+                            }
                             let drag = ui.interact(
                                 drag_rect,
                                 ui.id().with("titlebar-drag"),
