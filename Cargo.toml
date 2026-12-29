@@ -58,3 +58,6 @@ winreg = "0.10"
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[patch.crates-io]
+winit = { path = "vendor/winit" }
