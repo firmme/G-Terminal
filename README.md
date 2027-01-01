@@ -6,14 +6,24 @@
 
 ### Windows x64
 
-已安装 [Scoop](https://scoop.sh/) 时，在 PowerShell 运行：
+首次安装 Scoop：从开始菜单打开普通 **PowerShell**（无需管理员），依次执行：
+
+```powershell
+Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+irm https://get.scoop.sh | iex
+scoop install git
+```
+
+已安装 Scoop 和 Git 可跳过；找不到 `scoop` 命令时，安装后关闭并重新打开终端。若电脑的组织策略限制脚本执行，请联系管理员。
+
+安装 G-Terminal：
 
 ```powershell
 scoop bucket add firmme https://github.com/firmme/scoop-bucket
 scoop install firmme/g-terminal
 ```
 
-也可以到 [GitHub Releases](https://github.com/firmme/G-Terminal/releases/latest) 下载 Windows 便携 ZIP，解压后运行 `g-terminal.exe`。推荐 Windows 11；本地终端使用 Windows 10 1809 起提供的 ConPTY。WinGet 上架待审核，目前请用 Scoop 或 Releases。
+也可以到 [GitHub Releases](https://github.com/firmme/G-Terminal/releases/latest) 下载 Windows 便携 ZIP，解压后运行 `g-terminal.exe`。推荐 Windows 11；本地终端使用 Windows 10 1809 起提供的 ConPTY。WinGet [首次收录已合并](https://github.com/microsoft/winget-pkgs/pull/502166)，等待安装源同步。
 
 ### macOS（Apple 芯片）
 
